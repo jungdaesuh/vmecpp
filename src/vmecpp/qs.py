@@ -28,6 +28,7 @@ from collections.abc import Sequence
 import jax
 import jax.numpy as jnp
 
+from vmecpp._wout_constants import register_jax_pytrees_if_loaded
 from vmecpp.geometry import Geometry, evaluate
 
 # VMEC++ fixes the sign of the Jacobian to -1, and stores the field components
@@ -175,3 +176,6 @@ def quasisymmetry_total(geometry: Geometry, *args, **kwargs) -> jax.Array:
     """Return the scalar quasisymmetry error ``f``, the sum of squared residuals."""
     residuals = quasisymmetry_residuals(geometry, *args, **kwargs)
     return jnp.sum(residuals**2)
+
+
+register_jax_pytrees_if_loaded()
