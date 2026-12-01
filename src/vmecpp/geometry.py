@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from vmecpp._wout_constants import register_jax_pytrees_if_loaded
 from vmecpp.cpp import _vmecpp  # type: ignore
 
 
@@ -258,3 +259,6 @@ def evaluate(geometry: Geometry, coordinates: jax.Array) -> jax.Array:
     spatial derivatives do not invoke nested automatic differentiation.
     """
     return _values(geometry, coordinates)
+
+
+register_jax_pytrees_if_loaded()

@@ -36,6 +36,7 @@ import numpy as np
 import scipy.linalg
 
 from vmecpp import autodiff_wout, geometry
+from vmecpp._wout_constants import register_jax_pytrees_if_loaded
 from vmecpp.cpp import _vmecpp  # type: ignore
 
 _GEOMETRY_COEFFICIENTS = (
@@ -977,3 +978,6 @@ class _RunSolver(DifferentiableVmec):
 
 
 __all__ = ["DifferentiableVmec", "make_solver"]
+
+
+register_jax_pytrees_if_loaded()
