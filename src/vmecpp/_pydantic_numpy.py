@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2024-present Proxima Fusion GmbH <info@proximafusion.com>
 #
 # SPDX-License-Identifier: MIT
+import sys
 import types
 import typing
 from collections.abc import Callable, Mapping
@@ -154,11 +155,53 @@ JAX array handling works as follows:
 """
 NpOrAbstractArray = np.ndarray | jt.AbstractArray
 
-NpOrJax = np.ndarray | jt.Array
-"""Array type for fields that hold numpy arrays, or JAX arrays on the autodiff path."""
 
-FloatOrJax = float | jt.Float[jt.Array, ""]
-"""Scalar type for fields that hold a float, or a 0-d JAX array on the autodiff path."""
+class _LazyJaxArrayMeta(type):
+    """Recognize JAX arrays without importing JAX to define the models."""
+
+    def __instancecheck__(cls, instance):
+        jax_array = getattr(sys.modules.get("jax"), "Array", None)
+        if jax_array is None:
+            return False
+        if not hasattr(instance, "shape") or not hasattr(instance, "dtype"):
+            return False
+        return isinstance(instance, jax_array)
+
+    def __subclasscheck__(cls, subclass):
+        if subclass is cls:
+            return True
+        jax_array = getattr(sys.modules.get("jax"), "Array", None)
+        if jax_array is None or not isinstance(subclass, type):
+            return False
+        return issubclass(subclass, jax_array)
+
+
+class _LazyJaxArray(metaclass=_LazyJaxArrayMeta):
+    pass
+
+
+# ``type.__name__`` is a data descriptor, so assigning these in the class body
+# would not change the type name.
+_LazyJaxArray.__name__ = "Array"
+_LazyJaxArray.__qualname__ = "Array"
+
+
+if typing.TYPE_CHECKING:
+    _JaxArrayType: typing.TypeAlias = jt.Array
+else:
+    _JaxArrayType = _LazyJaxArray
+
+NpOrJax = np.ndarray | _JaxArrayType
+"""Array type for fields that hold numpy arrays, or JAX arrays on the autodiff path.
+
+Uses `_LazyJaxArray` at runtime; static type checkers see `jt.Array`.
+"""
+
+FloatOrJax = float | jt.Float[_JaxArrayType, ""]
+"""Scalar type for fields that hold a float, or a 0-d JAX array on the autodiff path.
+
+Uses `_LazyJaxArray` at runtime; static type checkers see `jt.Array`.
+"""
 
 AnyJsonValue = dict | list | str | int | float | bool | None
 """Type alias for any value that can be part of a JSON object."""

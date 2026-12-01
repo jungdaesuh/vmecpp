@@ -4,36 +4,33 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import enum
+import importlib
+import importlib.util
 import json
 import logging
 import os
 import sys
 import tempfile
+import threading
 import types
 import typing
 import warnings
 from collections.abc import Generator
 from pathlib import Path
 
-import jax
-import jax.core
 import jaxtyping as jt
 import netCDF4
 import numpy as np
 import pydantic
 
-try:
-    from jax import enable_x64  # pyright: ignore[reportAttributeAccessIssue]
-except ImportError:  # jax < 0.7, the last releases for Python 3.10
-    from jax.experimental import (
-        enable_x64,  # pyright: ignore[reportAttributeAccessIssue]
-    )
-
-from vmecpp import _util, autodiff_wout
-from vmecpp import geometry as _geometry
-from vmecpp._continuation import _run_fourier_continuation, interpolate_solution
+from vmecpp import _util, _wout_constants
+from vmecpp._continuation import (
+    _run_fourier_continuation,
+    interpolate_solution,
+)
 from vmecpp._free_boundary import (
     MagneticFieldFunction,
     MagneticFieldResponseTable,
@@ -52,10 +49,32 @@ from vmecpp._pydantic_numpy import (
     BaseModelWithNumpy,
     FloatOrJax,
     NpOrJax,
+    _LazyJaxArray,
     own_model_fields,
 )
 from vmecpp._rescale import rescale
 from vmecpp.cpp import _vmecpp  # type: ignore # bindings to the C++ core
+
+
+class _LazyModuleProxy:
+    """Import a module on first attribute access, e.g. while resolving type hints."""
+
+    def __init__(self, module_name: str, attr_name: str) -> None:
+        object.__setattr__(self, "_module_name", module_name)
+        object.__setattr__(self, "_attr_name", attr_name)
+
+    def __getattr__(self, item: str):
+        if item.startswith("__") and item.endswith("__"):
+            raise AttributeError(item)
+        module = importlib.import_module(object.__getattribute__(self, "_module_name"))
+        globals()[object.__getattribute__(self, "_attr_name")] = module
+        return getattr(module, item)
+
+
+if typing.TYPE_CHECKING:
+    from vmecpp import geometry as _geometry
+else:
+    _geometry = _LazyModuleProxy("vmecpp.geometry", "_geometry")
 
 HotRestartMismatchError = _vmecpp.HotRestartMismatchError
 """Raised (a ValueError) when the ``restart_from`` state does not match the input."""
@@ -1832,7 +1851,7 @@ class VmecWOut(BaseModelWithNumpy):
                 elif value is None:
                     # Skip None values (e.g., asymmetric arrays when lasym=False)
                     continue
-                elif isinstance(value, (np.ndarray, list, jt.Array)):
+                elif isinstance(value, (np.ndarray, list, _LazyJaxArray)):
                     value_array = np.array(value)
                     # Fallback to default dimension names like dim_00001, dim_00002, etc.
                     shape_string = tuple(
@@ -1936,6 +1955,10 @@ class VmecWOut(BaseModelWithNumpy):
 
     @staticmethod
     def _from_cpp_wout(cpp_wout: _vmecpp.VmecppWOut) -> VmecWOut:
+        if not _JAX_PYTREES_REGISTERED:
+            jax_mod = _get_initialized_jax()
+            if jax_mod is not None:
+                _try_register_jax_pytrees(jax_mod)
         attrs = {}
 
         # These attributes are the same in VMEC++ and in Fortran VMEC
@@ -2129,7 +2152,11 @@ class _ModelAuxData:
         return hash(self.key)
 
 
-def _register_model_pytree(model_type, leaf_names, unkeyed=frozenset()) -> None:
+def _register_model_pytree(
+    model_type, leaf_names, unkeyed=frozenset(), *, jax_mod
+) -> None:
+    if model_type in _registered_pytree_types:
+        return
     leaf_names = tuple(leaf_names)
 
     def flatten(model):
@@ -2149,16 +2176,158 @@ def _register_model_pytree(model_type, leaf_names, unkeyed=frozenset()) -> None:
             **aux.extra,
         )
 
-    jax.tree_util.register_pytree_node(model_type, flatten, unflatten)
+    jax_mod.tree_util.register_pytree_node(model_type, flatten, unflatten)
+    _registered_pytree_types.add(model_type)
 
 
-# The physics fields and the vacuum potential are the leaves; input echoes and
-# sizes key the jit cache, the solver diagnostics travel along without keying it.
-_register_model_pytree(
-    VmecWOut,
-    (*autodiff_wout.WOUT_QUANTITIES, "potvac"),
-    unkeyed=frozenset(autodiff_wout.UNKNOWN_DIAGNOSTICS),
-)
+_PYTREE_LOCK = threading.Lock()
+_FINDER_LOCK = threading.Lock()
+_JAX_PYTREES_REGISTERED = False
+_JAX_IMPORT_FINDER = None
+_registered_pytree_types: set[type] = set()
+
+
+class _PostImportLoader:
+    """Proxy a module loader and register the pytrees after the module executes."""
+
+    def __init__(self, wrapped_loader, on_loaded=None) -> None:
+        self._wrapped = wrapped_loader
+        self._on_loaded = on_loaded
+
+    def exec_module(self, module) -> None:
+        self._wrapped.exec_module(module)
+        spec = getattr(module, "__spec__", None)
+        if spec is not None and spec.loader is self:
+            spec.loader = self._wrapped
+        if getattr(module, "__loader__", None) is self:
+            module.__loader__ = self._wrapped
+        if self._on_loaded is None:
+            _try_register_jax_pytrees(module)
+        else:
+            try:
+                self._on_loaded(module)
+            except Exception:
+                logger.warning(
+                    "Could not register the vmecpp pytrees after importing jax",
+                    exc_info=True,
+                )
+
+    def __getattr__(self, item):
+        return getattr(self._wrapped, item)
+
+
+class _LegacyPostImportLoader:
+    """Proxy a legacy load_module-only loader and register the pytrees after loading."""
+
+    def __init__(self, wrapped_loader, on_loaded=None, original_spec=None) -> None:
+        self._wrapped = wrapped_loader
+        self._on_loaded = on_loaded
+        self._original_spec = original_spec
+
+    def load_module(self, fullname):
+        module = self._wrapped.load_module(fullname)
+        if getattr(module, "__loader__", None) in (None, self):
+            module.__loader__ = self._wrapped
+        spec = getattr(module, "__spec__", None)
+        if spec is None:
+            if self._original_spec is not None:
+                module.__spec__ = copy.copy(self._original_spec)
+        elif spec.loader is self:
+            spec.loader = self._wrapped
+        if self._on_loaded is None:
+            _try_register_jax_pytrees(module)
+        else:
+            try:
+                self._on_loaded(module)
+            except Exception:
+                logger.warning(
+                    "Could not register the vmecpp pytrees after importing jax",
+                    exc_info=True,
+                )
+        return module
+
+    def __getattr__(self, item):
+        return getattr(self._wrapped, item)
+
+
+class _JaxPostImportFinder:
+    """Register the vmecpp pytrees as soon as JAX finishes importing."""
+
+    _vmecpp_jax_post_import_finder = True
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != "jax" or _JAX_PYTREES_REGISTERED:
+            return None
+        if getattr(self._local, "busy", False):
+            return None
+        self._local.busy = True
+        try:
+            spec = self._find_spec_after_self(fullname, path, target)
+        finally:
+            self._local.busy = False
+        if (
+            spec is None
+            or spec.loader is None
+            or isinstance(spec.loader, (_PostImportLoader, _LegacyPostImportLoader))
+        ):
+            return None
+        # Clone the original spec so loader_state, cached, origin,
+        # has_location, parent, ... are preserved identically.
+        wrapped = copy.copy(spec)
+        if callable(getattr(spec.loader, "exec_module", None)):
+            wrapped.loader = _PostImportLoader(spec.loader)  # pyright: ignore[reportAttributeAccessIssue]
+        elif callable(getattr(spec.loader, "load_module", None)):
+            wrapped.loader = _LegacyPostImportLoader(  # pyright: ignore[reportAttributeAccessIssue]
+                spec.loader, original_spec=spec
+            )
+        else:
+            return None
+        return wrapped
+
+    def _find_spec_after_self(self, fullname, path, target):
+        """Ask the finders behind this one for the spec, without recursing."""
+        try:
+            index = sys.meta_path.index(self)
+        except ValueError:
+            return None
+        for finder in sys.meta_path[index + 1 :]:
+            find_spec = getattr(finder, "find_spec", None)
+            if find_spec is not None:
+                spec = find_spec(fullname, path, target)
+            else:
+                if sys.version_info >= (3, 12):
+                    continue
+                find_module = getattr(finder, "find_module", None)
+                if find_module is None:
+                    continue
+                loader = find_module(fullname, path)
+                if loader is None:
+                    continue
+                spec = importlib.util.spec_from_loader(fullname, loader)
+            if spec is not None:
+                return spec
+        return None
+
+
+def _install_jax_import_hook() -> None:
+    """Keep exactly one finder that registers the pytrees after ``import jax``."""
+    global _JAX_IMPORT_FINDER  # noqa: PLW0603
+    with _FINDER_LOCK:
+        finders = [
+            finder
+            for finder in sys.meta_path
+            if not getattr(finder, "_vmecpp_jax_post_import_finder", False)
+        ]
+        if _JAX_PYTREES_REGISTERED:
+            _JAX_IMPORT_FINDER = None
+            if len(finders) != len(sys.meta_path):
+                sys.meta_path[:] = finders
+            return
+        _JAX_IMPORT_FINDER = _JaxPostImportFinder()
+        sys.meta_path[:] = [_JAX_IMPORT_FINDER, *finders]
 
 
 class Threed1Volumetrics(BaseModelWithNumpy):
@@ -2769,21 +2938,130 @@ class VmecOutput(BaseModelWithNumpy):
     """Python equivalent of VMEC's "wout" file."""
 
 
-# The boundary is the differentiable input; the other fields key the jit cache.
-_register_model_pytree(VmecInput, ("rbc", "zbs"))
-# Every field of the output and of its C++ tables is a leaf.
-for _model_type in (
-    JxBOut,
-    Mercier,
-    Threed1Volumetrics,
-    Threed1FirstTable,
-    Threed1GeometricAndMagneticQuantities,
-    Threed1AxisGeometry,
-    Threed1Betas,
-    Threed1ShafranovIntegrals,
-    VmecOutput,
-):
-    _register_model_pytree(_model_type, own_model_fields(_model_type))
+def _ensure_jax_pytrees_registered(jax_mod=None) -> None:
+    """Register the Pydantic models with JAX, once, importing JAX on demand."""
+    global _JAX_PYTREES_REGISTERED  # noqa: PLW0603
+    if _JAX_PYTREES_REGISTERED:
+        return
+    if jax_mod is None:
+        import jax as jax_mod  # noqa: PLC0415
+    with _PYTREE_LOCK:
+        if _JAX_PYTREES_REGISTERED:
+            return
+
+        # The physics fields and the vacuum potential are the leaves; input echoes
+        # and sizes key the jit cache, the solver diagnostics travel along without
+        # keying it.
+        _register_model_pytree(
+            VmecWOut,
+            (*_wout_constants.WOUT_QUANTITIES, "potvac"),
+            unkeyed=frozenset(_wout_constants.UNKNOWN_DIAGNOSTICS),
+            jax_mod=jax_mod,
+        )
+        # The boundary is the differentiable input; the other fields key the jit
+        # cache.
+        _register_model_pytree(VmecInput, ("rbc", "zbs"), jax_mod=jax_mod)
+        # Every field of the output and of its C++ tables is a leaf.
+        for _model_type in (
+            JxBOut,
+            Mercier,
+            Threed1Volumetrics,
+            Threed1FirstTable,
+            Threed1GeometricAndMagneticQuantities,
+            Threed1AxisGeometry,
+            Threed1Betas,
+            Threed1ShafranovIntegrals,
+            VmecOutput,
+        ):
+            _register_model_pytree(
+                _model_type, own_model_fields(_model_type), jax_mod=jax_mod
+            )
+        _JAX_PYTREES_REGISTERED = True
+
+
+def _try_register_jax_pytrees(jax_mod) -> None:
+    """Register the vmecpp pytrees, logging failures instead of propagating them."""
+    try:
+        _ensure_jax_pytrees_registered(jax_mod)
+    except Exception:
+        logger.warning(
+            "Could not register the vmecpp pytrees after importing jax",
+            exc_info=True,
+        )
+
+
+def _get_initialized_jax(*, allow_initializing: bool = False):
+    """The fully initialized ``jax`` module, or None while it is absent/partial."""
+    jax_mod = sys.modules.get("jax")
+    if not isinstance(jax_mod, types.ModuleType):
+        return None
+    # ``sys.modules["jax"]`` is populated before ``exec_module`` runs, so
+    # ``tree_util`` can be bound while the module body is still executing.
+    if not allow_initializing and getattr(
+        getattr(jax_mod, "__spec__", None), "_initializing", False
+    ):
+        return None
+    if not callable(
+        getattr(getattr(jax_mod, "tree_util", None), "register_pytree_node", None)
+    ):
+        return None
+    return jax_mod
+
+
+def _wait_for_inflight_jax_import() -> None:
+    """Wait for any concurrent ``import jax`` to finish without importing JAX."""
+    bootstrap = getattr(importlib, "_bootstrap", None)
+    lock_unlock = getattr(bootstrap, "_lock_unlock_module", None)
+    if lock_unlock is not None:
+        lock_unlock("jax")
+        return
+    if "jax" in sys.modules and _get_initialized_jax() is None:
+        with contextlib.suppress(Exception):
+            import jax as _jax_mod  # noqa: F401, PLC0415
+
+
+def _load_jax():
+    """Import JAX and make sure the vmecpp pytrees are registered."""
+    import jax as jax_mod  # noqa: PLC0415
+    import jax.core  # noqa: PLC0415
+
+    _ensure_jax_pytrees_registered()
+    return jax_mod
+
+
+def enable_x64(*args, **kwargs):
+    """Enable 64-bit precision in JAX, importing JAX on first use."""
+    jax_mod = _load_jax()
+    fn = getattr(jax_mod, "enable_x64", None)
+    if fn is None:
+        import jax.experimental  # noqa: F401, PLC0415
+
+        fn = jax_mod.experimental.enable_x64  # pyright: ignore[reportAttributeAccessIssue]
+    return fn(*args, **kwargs)
+
+
+_LAZY_SUBMODULES = frozenset({"autodiff", "autodiff_wout", "geometry", "qs"})
+
+if typing.TYPE_CHECKING:
+    from vmecpp import (  # noqa: I001
+        autodiff as autodiff,
+        autodiff_wout as autodiff_wout,
+        geometry as geometry,
+        qs as qs,
+    )
+else:
+
+    def __getattr__(name: str):
+        if name in _LAZY_SUBMODULES:
+            module = importlib.import_module(f"vmecpp.{name}")
+            globals()[name] = module
+            return module
+        msg = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(msg)
+
+
+def __dir__():
+    return sorted(set(globals()) | _LAZY_SUBMODULES)
 
 
 def _output_tables_from_cpp(cpp_output_quantities) -> dict[str, typing.Any]:
@@ -2825,15 +3103,18 @@ def _wout_from_output_stage(vmec_input: VmecInput, cpp_output_quantities) -> Vme
     does keeps <B_u> at the prescribed current to roundoff.
     """
     wout = VmecWOut._from_cpp_wout(cpp_output_quantities.wout)
+    _load_jax()
+    from vmecpp import autodiff_wout, geometry  # noqa: PLC0415
+
     if vmec_input.ncurr == 1:
         profile = {"current_half": np.asarray(wout.buco)[1:]}
     else:
         profile = {"iota_half": np.asarray(wout.iotas)[1:]}
     with enable_x64(True):
         quantities = autodiff_wout.wout_quantities(
-            _geometry.make(cpp_output_quantities),
+            geometry.make(cpp_output_quantities),
             vmec_input,
-            mass_half=np.asarray(wout.mass)[1:] * autodiff_wout.MU_0,
+            mass_half=np.asarray(wout.mass)[1:] * _wout_constants.MU_0,
             **profile,
         )
     # writable NumPy arrays and Python floats, as the C++ wout provides
@@ -2875,7 +3156,9 @@ def _run_traced(
     output stage; under ``jax.jit`` they are ``None`` and
     :data:`vmecpp.autodiff_wout.UNKNOWN_DIAGNOSTICS`.
     """
-    from vmecpp import autodiff  # noqa: PLC0415
+    from vmecpp import autodiff, autodiff_wout  # noqa: PLC0415
+
+    jax = _load_jax()
 
     unsupported = {
         "a free-boundary input": vmec_input.lfreeb,
@@ -2905,8 +3188,11 @@ def _run_traced(
     shape = np.shape(vmec_input.rbc)
     profiles = {
         name: getattr(vmec_input, name)
-        for name in autodiff_wout.PROFILE_PARAMETERS
-        if isinstance(getattr(vmec_input, name), jax.core.Tracer)
+        for name in _wout_constants.PROFILE_PARAMETERS
+        if isinstance(
+            getattr(vmec_input, name),
+            jax.core.Tracer,  # pyright: ignore[reportAttributeAccessIssue]
+        )
     }
     # concrete placeholders; the forward solve receives the traced values
     placeholders = {name: np.zeros(np.shape(value)) for name, value in profiles.items()}
@@ -3120,6 +3406,7 @@ class SolverState:
 
     @staticmethod
     def _from_cpp(cpp_state: _vmecpp.SolverState) -> SolverState:
+        geometry_mod = importlib.import_module("vmecpp.geometry")
         return SolverState(
             iteration=cpp_state.iteration,
             multigrid_step=cpp_state.multigrid_step,
@@ -3133,7 +3420,7 @@ class SolverState:
             jacobian_resets=cpp_state.jacobian_resets,
             vacuum_pressure_active=cpp_state.vacuum_pressure_active,
             mhd_energy=cpp_state.mhd_energy,
-            geometry=_geometry.from_cpp(cpp_state.geometry),
+            geometry=geometry_mod.from_cpp(cpp_state.geometry),
             half_grid=HalfGridFields._from_cpp(cpp_state.half_grid),
             curr_h=np.array(cpp_state.curr_h),
         )
@@ -3195,8 +3482,20 @@ def run(
     """
     input = VmecInput.model_validate(input)
 
-    traceable = ("rbc", "zbs", *autodiff_wout.PROFILE_PARAMETERS)
-    if any(isinstance(getattr(input, name), jax.core.Tracer) for name in traceable):
+    jax_mod = _get_initialized_jax()
+    if jax_mod is not None:
+        _try_register_jax_pytrees(jax_mod)
+    jax_core = sys.modules.get("jax.core") or getattr(
+        sys.modules.get("jax"), "core", None
+    )
+    tracer_cls = getattr(jax_core, "Tracer", None)
+    if tracer_cls is None and jax_mod is not None:
+        jax_core = importlib.import_module("jax.core")
+        tracer_cls = getattr(jax_core, "Tracer", None)
+    if isinstance(tracer_cls, type) and any(
+        isinstance(getattr(input, name), tracer_cls)
+        for name in ("rbc", "zbs", *_wout_constants.PROFILE_PARAMETERS)
+    ):
         return _run_traced(
             input,
             magnetic_field,
@@ -3502,3 +3801,24 @@ __all__ = [  # noqa: RUF022
     "HalfGridFields",
     "has_exact_force_jacobian",
 ]
+
+
+def _initialize_jax_hooks() -> None:
+    """Register an existing JAX import and install the post-import finder."""
+    ready_jax = _get_initialized_jax()
+    if ready_jax is not None:
+        _try_register_jax_pytrees(ready_jax)
+    _install_jax_import_hook()
+    if not _JAX_PYTREES_REGISTERED:
+        _wait_for_inflight_jax_import()
+        # Any other thread's ``import jax`` has finished, so a module that is
+        # still initializing here is this thread's own, e.g. a JAX loader
+        # completion callback importing vmecpp while ``jax`` is executing.
+        ready_jax = _get_initialized_jax() or _get_initialized_jax(
+            allow_initializing=True
+        )
+        if ready_jax is not None:
+            _try_register_jax_pytrees(ready_jax)
+
+
+_initialize_jax_hooks()

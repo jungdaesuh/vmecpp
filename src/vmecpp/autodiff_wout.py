@@ -19,8 +19,13 @@ import jax.numpy as jnp
 import numpy as np
 
 from vmecpp import geometry as vmec_geometry
-
-MU_0 = 4.0e-7 * np.pi
+from vmecpp._wout_constants import (
+    MU_0,
+    PROFILE_PARAMETERS,
+    UNKNOWN_DIAGNOSTICS,
+    WOUT_QUANTITIES,
+    register_jax_pytrees_if_loaded,
+)
 
 # Blending weight of the two full-grid estimates of B_v in the hybrid lambda
 # force, 2 * kPDamp * (1 - s) in the C++ radial profiles.
@@ -39,90 +44,6 @@ _ION_LARMOR_AT_1T = 3.2e-3
 # Fortran VMEC's padded lengths of the profile coefficient and spline arrays.
 _PRESET = 21
 _NDFMAX = 101
-
-WOUT_QUANTITIES = (
-    "rmnc",
-    "zmns",
-    "lmns",
-    "lmns_full",
-    "gmnc",
-    "bmnc",
-    "bsubumnc",
-    "bsubvmnc",
-    "bsubsmns",
-    "bsupumnc",
-    "bsupvmnc",
-    "currumnc",
-    "currvmnc",
-    "rmns",
-    "zmnc",
-    "lmnc",
-    "lmnc_full",
-    "gmns",
-    "bmns",
-    "bsubumns",
-    "bsubvmns",
-    "bsubsmnc",
-    "bsupumns",
-    "bsupvmns",
-    "currumns",
-    "currvmns",
-    "raxis_cc",
-    "zaxis_cs",
-    "raxis_cs",
-    "zaxis_cc",
-    "iotas",
-    "iotaf",
-    "q_factor",
-    "phi",
-    "phipf",
-    "phips",
-    "chi",
-    "chipf",
-    "presf",
-    "pres",
-    "mass",
-    "vp",
-    "buco",
-    "bvco",
-    "jcuru",
-    "jcurv",
-    "jdotb",
-    "bdotb",
-    "bdotgradv",
-    "specw",
-    "over_r",
-    "beta_vol",
-    "equif",
-    "DMerc",
-    "DShear",
-    "DWell",
-    "DCurr",
-    "DGeod",
-    "wb",
-    "wp",
-    "rmax_surf",
-    "rmin_surf",
-    "zmax_surf",
-    "aspect",
-    "betatotal",
-    "betapol",
-    "betator",
-    "betaxis",
-    "b0",
-    "rbtor0",
-    "rbtor",
-    "IonLarmor",
-    "volavgB",
-    "ctor",
-    "Aminor_p",
-    "Rmajor_p",
-    "volume",
-)
-"""The ``VmecWOut`` fields computed by :func:`wout_quantities`.
-
-The non-stellarator-symmetric fields are ``None`` for ``lasym=False``.
-"""
 
 _ASYMMETRIC_QUANTITIES = frozenset(
     {
@@ -720,26 +641,6 @@ def static_fields(vmec_input: Any) -> dict[str, Any]:
     }
 
 
-UNKNOWN_DIAGNOSTICS: dict[str, Any] = {
-    "ier_flag": -1,
-    "niter": 0,
-    "itfsq": 0,
-    "fsqr": np.nan,
-    "fsqz": np.nan,
-    "fsql": np.nan,
-    "fsqt": np.zeros(0),
-    "force_residual_r": np.zeros(0),
-    "force_residual_z": np.zeros(0),
-    "force_residual_lambda": np.zeros(0),
-    "delbsq": np.zeros(0),
-    "lcfs_force": np.zeros(0),
-    "restart_reason_timetrace": np.zeros(0, dtype=np.int64),
-    "wdot": np.zeros(0),
-}
-"""Solver diagnostics of a ``VmecWOut`` whose solve is not observable, e.g. under
-``jax.jit``: ``ier_flag = -1``, NaN residuals and empty traces."""
-
-
 def toroidal_flux_derivative(vmec_input: Any, s: np.ndarray) -> np.ndarray:
     """``d phi / d s`` of the input flux profile, before the ``2 pi`` and sign
     factors."""
@@ -778,16 +679,6 @@ def mass_profile(vmec_input: Any, s_half: np.ndarray) -> np.ndarray:
         phip_half = toroidal_flux_derivative(vmec_input, s_half)
         mass = mass * (np.abs(phip_half) * r00) ** vmec_input.gamma
     return mass
-
-
-PROFILE_PARAMETERS = {
-    "am": "pmass_type",
-    "pres_scale": "pmass_type",
-    "ai": "piota_type",
-    "ac": "pcurr_type",
-    "curtor": "pcurr_type",
-}
-"""The differentiable profile fields and the profile type each belongs to."""
 
 
 def half_grid_profiles(vmec_input: Any, ns: int, parameters: dict) -> jax.Array:
@@ -1718,3 +1609,6 @@ __all__ = [
     "toroidal_flux_derivative",
     "wout_quantities",
 ]
+
+
+register_jax_pytrees_if_loaded()
