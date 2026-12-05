@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2024-present Proxima Fusion GmbH <info@proximafusion.com>
+#
+# SPDX-License-Identifier: MIT
+#
+# Vendored BSD-3-Clause PocketFFT header-only library for vmecpp's toroidal FFT path.
+# See README.md and LICENSE.md for upstream provenance and license.
+
+cc_library(
+    name = "pocketfft",
+    hdrs = ["pocketfft_hdronly.h"],
+    includes = ["."],
+    visibility = ["//visibility:public"],
+)

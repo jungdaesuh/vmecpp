@@ -10,8 +10,10 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-set(CMAKE_CXX_FLAGS "-fPIC -Wall -Wextra")
+# Preserve flags supplied by the caller/package manager; never clobber them.
+string(APPEND CMAKE_CXX_FLAGS " -fPIC -Wall -Wextra")
 set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g")
+# Double-precision C++ solver; -ffast-math is never enabled.
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG -fno-math-errno")
 
 # LTO: cross-TU inlining and dead-code elimination, ~1/3 smaller binaries.
@@ -225,6 +227,20 @@ include_directories(${PROJECT_SOURCE_DIR}/src/vmecpp/cpp)
 # Assemble the VMEC++ source tree.
 # Start out with ABSCAB sources - no need for a separate library for ABSCAB.
 set(vmecpp_sources ${abscab_sources})
+option(VMECPP_USE_POCKETFFT
+       "Use PocketFFT for general SIMD-batched toroidal transforms" ON)
+if(VMECPP_USE_POCKETFFT)
+  include_directories(${PROJECT_SOURCE_DIR}/src/vmecpp/cpp/third_party/pocketfft)
+endif()
+option(VMECPP_USE_LAPACK "Use BLAS/LAPACK for NESTOR dense LU" ON)
+if(VMECPP_USE_LAPACK)
+  find_package(LAPACK)
+  if(LAPACK_FOUND)
+    message(STATUS "LAPACK found: ${LAPACK_LIBRARIES}")
+  else()
+    message(STATUS "LAPACK not found; NESTOR dense LU stays on Eigen")
+  endif()
+endif()
 add_subdirectory(src)
 
 # The computation core, built once per target ISA. Variants share one SONAME and
@@ -260,6 +276,17 @@ function(vmecpp_add_core target)
     target_link_libraries(${target} PRIVATE ${target}_fftx)
     target_compile_definitions(${target} PUBLIC VMECPP_USE_FFTX)
   endif()
+  if(VMECPP_USE_POCKETFFT)
+    target_compile_definitions(${target} PUBLIC VMECPP_USE_POCKETFFT)
+  endif()
+  if(VMECPP_USE_LAPACK AND LAPACK_FOUND)
+    target_compile_definitions(${target} PUBLIC VMECPP_USE_LAPACK)
+    if(TARGET LAPACK::LAPACK)
+      target_link_libraries(${target} PRIVATE LAPACK::LAPACK)
+    else()
+      target_link_libraries(${target} PRIVATE ${LAPACK_LIBRARIES})
+    endif()
+  endif()
 
   if(OpenMP_CXX_FOUND)
     target_link_libraries(${target} PUBLIC OpenMP::OpenMP_CXX)
@@ -273,8 +300,9 @@ endfunction()
 # FFTX (SPIRAL-generated batched IPRDFT/PRDFT) for the toroidal FFT hot path.
 # The codelets are vendored under src/vmecpp/cpp/third_party/fftx_codelets/;
 # see that directory's README.md for what they cover and how to regenerate.
-# Pass -DVMECPP_USE_FFTX=OFF to fall back to the partial-DFT path.
-option(VMECPP_USE_FFTX "Use FFTX/SPIRAL kernels for toroidal transforms" ON)
+# Off by default: PocketFFT covers all shapes without compiling 3x hundreds of
+# unused SPIRAL codelets. Explicit -DVMECPP_USE_FFTX=ON still builds cleanly.
+option(VMECPP_USE_FFTX "Use FFTX/SPIRAL kernels for toroidal transforms" OFF)
 if(VMECPP_USE_FFTX)
   set(_fftx_dir "${PROJECT_SOURCE_DIR}/src/vmecpp/cpp/third_party/fftx_codelets")
   file(GLOB _fftx_iprdft_srcs CONFIGURE_DEPENDS
@@ -303,6 +331,13 @@ if(VMECPP_HWCAPS_DISPATCH)
   endif()
   vmecpp_add_core(vmecpp_core_v3 HWCAPS_SUBDIR x86-64-v3
                   COMPILE_OPTIONS -march=x86-64-v3)
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-march=x86-64-v4"
+                          VMECPP_COMPILER_SUPPORTS_X86_64_V4)
+  if(VMECPP_COMPILER_SUPPORTS_X86_64_V4)
+    vmecpp_add_core(vmecpp_core_v4 HWCAPS_SUBDIR x86-64-v4
+                    COMPILE_OPTIONS -march=x86-64-v4)
+  endif()
 endif()
 
 
@@ -341,6 +376,10 @@ install(TARGETS vmecpp_core LIBRARY DESTINATION vmecpp/cpp/.)
 if(VMECPP_HWCAPS_DISPATCH)
   install(TARGETS vmecpp_core_v3
           LIBRARY DESTINATION vmecpp/cpp/glibc-hwcaps/x86-64-v3/.)
+  if(TARGET vmecpp_core_v4)
+    install(TARGETS vmecpp_core_v4
+            LIBRARY DESTINATION vmecpp/cpp/glibc-hwcaps/x86-64-v4/.)
+  endif()
 endif()
 install(TARGETS indata2json DESTINATION vmecpp/cpp/third_party/indata2json/)
 
@@ -358,6 +397,9 @@ if(VMECPP_ENABLE_ENZYME)
   set(VMECPP_ENZYME_CORE_TARGETS vmecpp_core)
   if(VMECPP_HWCAPS_DISPATCH)
     list(APPEND VMECPP_ENZYME_CORE_TARGETS vmecpp_core_v3)
+    if(TARGET vmecpp_core_v4)
+      list(APPEND VMECPP_ENZYME_CORE_TARGETS vmecpp_core_v4)
+    endif()
   endif()
   # The Enzyme pass is an LLVM-version-specific plugin. icx/icpx (IntelLLVM)
   # cannot load a plugin built against a different upstream LLVM. Enzyme's output
