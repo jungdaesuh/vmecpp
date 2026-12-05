@@ -1,0 +1,123 @@
+# SPDX-FileCopyrightText: 2026 Proxima Fusion GmbH <info@proximafusion.com>
+#
+# SPDX-License-Identifier: MIT
+"""NESTOR vacuum overhaul: threading, lasym, axisymmetric and current parity."""
+
+import ctypes
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import vmecpp
+
+TEST_DATA_DIR = Path(__file__).parent.parent / "src/vmecpp/cpp/vmecpp/test_data"
+
+
+def _load(name: str, mgrid: str) -> vmecpp.VmecInput:
+    vmec_input = vmecpp.VmecInput.from_file(TEST_DATA_DIR / name)
+    vmec_input.mgrid_file = str(TEST_DATA_DIR / mgrid)
+    return vmec_input
+
+
+def _run(vmec_input: vmecpp.VmecInput, max_threads: int) -> vmecpp.VmecOutput:
+    return vmecpp.run(vmec_input, max_threads=max_threads, verbose=False)
+
+
+def _assert_close(name: str, actual, reference, rtol: float = 1e-8) -> None:
+    actual = np.asarray(actual)
+    reference = np.asarray(reference)
+    scale = max(float(np.max(np.abs(reference))), 1e-30)
+    np.testing.assert_allclose(
+        actual,
+        reference,
+        rtol=rtol,
+        atol=rtol * scale,
+        err_msg=name,
+    )
+
+
+def _assert_output_parity(actual: vmecpp.VmecOutput,
+                          reference: vmecpp.VmecOutput,
+                          vmec_input: vmecpp.VmecInput) -> None:
+    _assert_close("volume", actual.wout.volume, reference.wout.volume, 1e-9)
+    for name in ("rmnc", "zmns", "potvac"):
+        _assert_close(name, getattr(actual.wout, name),
+                      getattr(reference.wout, name))
+    if vmec_input.lasym:
+        for name in ("rmns", "zmnc"):
+            _assert_close(name, getattr(actual.wout, name),
+                          getattr(reference.wout, name))
+    ftol = float(np.asarray(vmec_input.ftol_array)[-1])
+    for name in ("fsqr", "fsqz", "fsql"):
+        assert getattr(actual.wout, name) <= ftol, name
+
+
+def test_multithread_parity_cth_like():
+    """T=1, T=4 and T=8 produce the same free-boundary equilibrium."""
+    vmec_input = _load("cth_like_free_bdy.json", "mgrid_cth_like.nc")
+    reference = _run(vmec_input, max_threads=1)
+    for max_threads in (4, 8):
+        actual = _run(vmec_input, max_threads=max_threads)
+        _assert_output_parity(actual, reference, vmec_input)
+
+
+def test_lasym_free_boundary_multithread_parity():
+    """The full four-quadrant lasym system is thread-count independent."""
+    vmec_input = _load("cth_like_free_bdy_asym.json", "mgrid_cth_like_asym.nc")
+    reference = _run(vmec_input, max_threads=1)
+    actual = _run(vmec_input, max_threads=4)
+    _assert_output_parity(actual, reference, vmec_input)
+    assert np.any(np.abs(np.asarray(reference.wout.rmns)) > 1e-10)
+
+
+def test_axisymmetric_free_boundary_multithread_parity():
+    """nZeta == 1 (nf == 0) free-boundary run is thread-count independent."""
+    vmec_input = _load("solovev_free_bdy.json", "mgrid_solovev.nc")
+    reference = _run(vmec_input, max_threads=1)
+    actual = _run(vmec_input, max_threads=4)
+    _assert_output_parity(actual, reference, vmec_input)
+
+
+@pytest.mark.parametrize("curtor", [0.0, 43229.08092460368])
+def test_net_toroidal_current_paths(curtor):
+    """Zero-current early exit and nonzero Hanson-Hirshman Biot-Savart agree."""
+    vmec_input = _load("cth_like_free_bdy.json", "mgrid_cth_like.nc")
+    vmec_input = vmec_input.model_copy(update={"curtor": curtor})
+    reference = _run(vmec_input, max_threads=1)
+    actual = _run(vmec_input, max_threads=4)
+    _assert_output_parity(actual, reference, vmec_input)
+
+
+def test_repeated_runs_same_process():
+    """Repeated runs in one process reuse/clean up the shared team state."""
+    vmec_input = _load("cth_like_free_bdy.json", "mgrid_cth_like.nc")
+    first = _run(vmec_input, max_threads=4)
+    second = _run(vmec_input, max_threads=4)
+    _assert_output_parity(second, first, vmec_input)
+
+
+def test_openblas_thread_count_preserved():
+    """The OpenBLAS thread guard restores the caller's previous thread count."""
+    try:
+        lib = ctypes.CDLL("libopenblas.so.0")
+    except OSError as exc:
+        pytest.skip(f"libopenblas.so.0 not available: {exc}")
+    try:
+        get_num_threads = lib.openblas_get_num_threads
+        set_num_threads = lib.openblas_set_num_threads
+    except AttributeError as exc:
+        pytest.skip(f"OpenBLAS thread-count API not available: {exc}")
+
+    orig = get_num_threads()
+    try:
+        set_num_threads(3)
+        assert get_num_threads() == 3
+        vmec_input = _load("cth_like_free_bdy.json", "mgrid_cth_like.nc")
+        vmec_input = vmec_input.model_copy(
+            update={"vacuum_mpol": 8, "vacuum_ntor": 8}
+        )
+        vmecpp.run(vmec_input, max_threads=4, verbose=False)
+        assert get_num_threads() == 3
+    finally:
+        set_num_threads(orig)

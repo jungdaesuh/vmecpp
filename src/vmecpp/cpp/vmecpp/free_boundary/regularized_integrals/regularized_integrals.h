@@ -6,6 +6,8 @@
 #define VMECPP_FREE_BOUNDARY_REGULARIZED_INTEGRALS_REGULARIZED_INTEGRALS_H_
 
 #include <Eigen/Dense>
+#include <functional>
+#include <span>
 
 #include "vmecpp/common/fourier_basis_fast_toroidal/fourier_basis_fast_toroidal.h"
 #include "vmecpp/common/sizes/sizes.h"
@@ -21,6 +23,15 @@ class RegularizedIntegrals {
                        const SurfaceGeometry* sg);
 
   void update(const Eigen::VectorXd& bDotN);
+
+  // Fused update: one L2-resident greenp row at a time, handed to on_greenp_row
+  // (klpRel, k_local, row) as soon as it is complete; on_lp_done(lp, k_start,
+  // k_end) closes the owned toroidal slice of one poloidal row.
+  void updateFused(
+      const Eigen::VectorXd& bDotN,
+      const std::function<void(int, int, std::span<const double>)>&
+          on_greenp_row,
+      const std::function<void(int, int, int)>& on_lp_done);
 
   Eigen::VectorXd gsave;
   Eigen::VectorXd dsave;
@@ -48,12 +59,13 @@ class RegularizedIntegrals {
   // approximation at toroidal image p (axisymmetric case only).
   std::vector<double> tanv_per_;
 
-  void computeConstants();
+  // Squared tangents and the reusable single-row Green's function buffer.
+  Eigen::VectorXd tanu2_;
+  Eigen::VectorXd tanv2_;
+  Eigen::VectorXd tanv_per2_;
+  Eigen::VectorXd greenp_row_;
 
-  // Axisymmetric (nZeta == 1) specialization of update(): performs the toroidal
-  // integral by summing over nvper_ toroidal images of the evaluation point,
-  // since the single-plane surface grid does not resolve the toroidal angle.
-  void updateAxisymmetric(const Eigen::VectorXd& bDotN);
+  void computeConstants();
 };
 
 }  // namespace vmecpp

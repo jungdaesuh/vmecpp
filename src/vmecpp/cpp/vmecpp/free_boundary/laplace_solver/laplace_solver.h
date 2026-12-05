@@ -6,6 +6,8 @@
 #define VMECPP_FREE_BOUNDARY_LAPLACE_SOLVER_LAPLACE_SOLVER_H_
 
 #include <Eigen/Dense>
+#include <memory>
+#include <span>
 #include <vector>
 
 #include "vmecpp/common/fourier_basis_fast_toroidal/fourier_basis_fast_toroidal.h"
@@ -15,22 +17,22 @@
 
 namespace vmecpp {
 
+// State shared by all per-thread LaplaceSolver instances of one vacuum solve.
+// It is keyed by the shared lu_decomposition object and only touched in the
+// LaplaceSolver constructor / destructor (never in the hot path).
+struct LaplaceTeamState;
+
 class LaplaceSolver {
  public:
-  // lu_decomposition is a non-owning pointer to a LU decomposition object
-  // that is shared across all per-thread LaplaceSolver instances of a given
-  // vacuum solve, exactly like matrixShare/bvecShare are spans into shared
-  // backing storage: DecomposeMatrix() (called by exactly one thread, guarded
-  // by an outer `#pragma omp single`) may run on a different LaplaceSolver
-  // object than the one whose SolveForPotential() (also single-threaded
-  // internally) later reads the factorization, so the decomposition itself
-  // must live outside any individual LaplaceSolver instance.
   LaplaceSolver(const Sizes* s, const FourierBasisFastToroidal* fb,
                 const TangentialPartitioning* tp, int nf, int mf,
                 std::span<double> matrixShare,
                 Eigen::PartialPivLU<Eigen::MatrixXd>* lu_decomposition,
                 std::span<double> bvecShare, std::span<double> reduce_slots);
 
+  ~LaplaceSolver();
+
+  // ---- Legacy staged API (unit tests / checkpoint path) ------------------
   void TransformGreensFunctionDerivative(const Eigen::VectorXd& greenp);
   void SymmetriseSourceTerm(const Eigen::VectorXd& gstore);
   void AccumulateFullGrpmn(const Eigen::VectorXd& grpmn_sin_singular,
@@ -40,56 +42,46 @@ class LaplaceSolver {
 
   void BuildMatrix();
   void DecomposeMatrix();
-  // For lasym = false, only bvec_sin_singular is consumed and bvec_cos_singular
-  // may be empty. For lasym = true both halves are required and bvecShare must
-  // be sized for 2 * mnpd entries.
   void SolveForPotential(const Eigen::VectorXd& bvec_sin_singular,
                          const Eigen::VectorXd& bvec_cos_singular = {});
 
+  // ---- Fused full-update API used by Nestor when checkpoints are off -----
+  void TransformGreensFunctionDerivativeForKlp(
+      int k_local, std::span<const double> greenp_row);
+  Eigen::MatrixXd& MutableGrpmnSinRowL() { return grpmn_sin_row_l_; }
+  Eigen::MatrixXd& MutableGrpmnCosRowL() { return grpmn_cos_row_l_; }
+  void FinishLpToroidalTransform(int lp, int k_start, int k_count);
+  void ComputeSourceBvec();
+  void AssembleMatrixRowPartitioned();
+
   // Green's function derivative Fourier transform, non-singular part,
-  // stellarator-symmetric.
-  // Logically [mnpd x numLocal] matrix stored as flat vector in column-major
-  // order.
+  // stellarator-symmetric. Logically [mnpd x numLocal], column-major.
   Eigen::VectorXd grpmn_sin;
 
-  // Green's function derivative Fourier transform, non-singular part,
-  // non-stellarator-symmetric.
-  // Logically [mnpd x numLocal] matrix stored as flat vector in column-major
-  // order.
+  // Non-stellarator-symmetric counterpart, same layout.
   Eigen::VectorXd grpmn_cos;
 
-  // Symmetrized source term, sin (anti-symmetric under (u,v) -> (-u,-v))
-  // half. Logically [nThetaReduced x nZeta] in row-major order.
+  // Symmetrized source term, [nThetaReduced x nZeta] row-major.
   Eigen::VectorXd gstore_symm;
 
-  // Symmetrized source term, cos (symmetric under (u,v) -> (-u,-v)) half.
-  // Same layout as gstore_symm; only allocated for lasym.
+  // Symmetrized cos-basis source term (lasym only).
   Eigen::VectorXd gstore_asym;
 
   // Fourier transform intermediate results for the sin-basis source.
-  // Logically [(2*nf+1) x nThetaReduced] matrices stored as flat vectors.
   Eigen::VectorXd bcos;
   Eigen::VectorXd bsin;
 
-  // Fourier transform intermediate results for the cos-basis source
-  // (lasym only). Same shape as bcos / bsin.
+  // Same for the cos-basis source (lasym only).
   Eigen::VectorXd bcos_asym;
   Eigen::VectorXd bsin_asym;
 
-  // Intermediate matrix transform results for the sin-basis kernel.
-  // Logically [mnpd * (2*nf+1) x nThetaEff] stored as flat vectors.
+  // Legacy staged intermediate matrices; lazily allocated on first use.
   Eigen::VectorXd actemp;
   Eigen::VectorXd astemp;
-
-  // Intermediate matrix transform results for the cos-basis kernel
-  // (lasym only). Same shape as actemp / astemp.
   Eigen::VectorXd actemp_cos;
   Eigen::VectorXd astemp_cos;
 
-  // Linear system blocks. The full lasym amatsq has four (mnpd x mnpd)
-  // quadrants: sin-sin (top-left), sin-cos (top-right), cos-sin
-  // (bottom-left), cos-cos (bottom-right). For lasym = false only
-  // amat_sin_sin and bvec_sin are populated.
+  // Linear system blocks (legacy staged path only).
   Eigen::VectorXd bvec_sin;
   Eigen::VectorXd bvec_cos;
   Eigen::VectorXd amat_sin_sin;
@@ -98,6 +90,10 @@ class LaplaceSolver {
   Eigen::VectorXd amat_cos_cos;
 
  private:
+  void EnsureLegacyGrpmn();
+  void EnsureLegacyKernelScratch();
+  void EnsureLegacyAmats();
+
   const Sizes& s_;
   const FourierBasisFastToroidal& fb_;
   const TangentialPartitioning& tp_;
@@ -105,34 +101,72 @@ class LaplaceSolver {
   int nf;
   int mf;
 
-  // needed for the dense linear solve (BuildMatrix/DecomposeMatrix/
-  // SolveForPotential)
-  // non-owning pointers
+  // non-owning shared spans
   std::span<double> matrixShare;
-  // Shared LU decomposition object; see the constructor comment for why this
-  // cannot be a plain member of LaplaceSolver.
   Eigen::PartialPivLU<Eigen::MatrixXd>* lu_decomposition_;
   std::span<double> bvecShare;
-
-  // One row per thread for SumOverThreads, reused by the matrix and the
-  // right-hand-side fold.
   std::span<double> reduce_slots_;
 
   // ----------------
 
   int numLocal;
 
-  // Pre-computed scaled Fourier basis matrices for efficient transforms
-  // cosnv_scaled: [(nf+1) x nZeta] - scaled toroidal cosine basis
-  // sinnv_scaled: [(nf+1) x nZeta] - scaled toroidal sine basis
+  // Pre-computed scaled Fourier basis matrices.
   Eigen::MatrixXd cosnv_scaled;
   Eigen::MatrixXd sinnv_scaled;
-
-  // cosmui_scaled: [nThetaReduced x (mf+1)] - scaled poloidal cosine basis
-  // sinmui_scaled: [nThetaReduced x (mf+1)] - scaled poloidal sine basis
+  Eigen::MatrixXd cosnv_scaled_t_;
+  Eigen::MatrixXd sinnv_scaled_t_;
   Eigen::MatrixXd cosmui_scaled;
   Eigen::MatrixXd sinmui_scaled;
 
+  // Precomputed full-range poloidal projection weights.
+  Eigen::MatrixXd w_sin_odd_;
+  Eigen::MatrixXd w_cos_even_;
+
+  // Owned poloidal rows.
+  int l_min_ = 0;
+  int l_max_ = -1;
+  int num_l_owned_ = 0;
+
+  // Fused-path scratch, all L2 resident and reused across lp.
+  Eigen::MatrixXd kernel_odd_;
+  Eigen::MatrixXd kernel_even_;
+  Eigen::MatrixXd g1_mat_;
+  Eigen::MatrixXd g2_mat_;
+  Eigen::MatrixXd gc_mat_;
+  Eigen::MatrixXd gs_mat_;
+  Eigen::MatrixXd grpmn_sin_row_l_;
+  Eigen::MatrixXd grpmn_cos_row_l_;
+  std::vector<Eigen::MatrixXd> ac_owned_;
+  std::vector<Eigen::MatrixXd> as_owned_;
+  std::vector<Eigen::MatrixXd> ac_cos_owned_;
+  std::vector<Eigen::MatrixXd> as_cos_owned_;
+
+  // Row partition of the assembled matrix (8-double/cache-line blocks).
+  int row_start_ = 0;
+  int row_end_ = 0;
+  int n_rows_ = 0;
+
+  Eigen::MatrixXd ac_n_;
+  Eigen::MatrixXd as_n_;
+  Eigen::MatrixXd p_sc_;
+  Eigen::MatrixXd p_cs_;
+  Eigen::MatrixXd p_cc_;
+  Eigen::MatrixXd p_ss_;
+
+  // Source-transform scratch.
+  Eigen::MatrixXd src_bcos_mat_;
+  Eigen::MatrixXd src_bsin_mat_;
+  Eigen::MatrixXd src_bcos_mat_asym_;
+  Eigen::MatrixXd src_bsin_mat_asym_;
+  Eigen::VectorXd src_result_;
+
+  Eigen::VectorXd solution_;
+
+  std::shared_ptr<LaplaceTeamState> team_;
+  const void* team_key_ = nullptr;
+
+  // Legacy staged-path scratch (never allocated on the fused path).
   Eigen::VectorXd grpOdd;
   Eigen::VectorXd grpEvn;
 };
