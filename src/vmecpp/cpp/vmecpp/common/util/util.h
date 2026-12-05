@@ -274,6 +274,25 @@ void TridiagonalSolveOpenMP(
     std::vector<double> &m_handover_az,
     std::vector<std::vector<double>> &m_handover_cz);
 
+// Mode-vectorized Thomas helpers. A batch is M independent tridiagonal systems
+// with the same uniform jMin/jMax; all arrays are J-major so the inner loop
+// over k vectorizes. c_prime[k] = a[j]/denom at row j and denom[k] is the exact
+// (already factorized) denominator, so the solve performs the same single IEEE
+// division as TridiagonalSolveSerial.
+//
+// in_stride / rhs_row_stride allow the matrix rows / RHS to live with a wider
+// stride (e.g. s_.mnsize) while the compact c_prime/denom/b_cached arrays keep
+// row stride M. A value of 0 means "use M".
+void TridiagonalFactorizeBatch(const double* a, const double* d,
+                               const double* b, int M, int jMin, int jMax,
+                               double* c_prime, double* denom_out,
+                               int in_stride = 0);
+void TridiagonalSolveFactoredBatch(const double* c_prime,
+                                   const double* denom, const double* b, int M,
+                                   int jMin, int jMax, double* rhs,
+                                   int rhs_stride, int nRHS,
+                                   int rhs_row_stride = 0);
+
 // ----------------------
 // VMEC-specific
 

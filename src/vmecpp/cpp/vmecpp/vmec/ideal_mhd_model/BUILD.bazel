@@ -33,11 +33,12 @@ cc_library(
     srcs = ["fft_toroidal.cc"],
     hdrs = ["fft_toroidal.h", "dft_data.h"],
     visibility = ["//visibility:public"],
-    defines = select({
+    defines = ["VMECPP_USE_POCKETFFT"] + select({
         ":fftx_disabled": [],
         "//conditions:default": ["VMECPP_USE_FFTX"],
     }),
     deps = [
+        "//third_party/pocketfft:pocketfft",
         "//vmecpp/common/flow_control:flow_control",
         "//vmecpp/common/fourier_basis_fast_poloidal",
         "//vmecpp/common/sizes:sizes",
@@ -46,6 +47,7 @@ cc_library(
         "//vmecpp/vmec/fourier_geometry:fourier_geometry",
         "//vmecpp/vmec/radial_partitioning:radial_partitioning",
         "//vmecpp/vmec/radial_profiles:radial_profiles",
+        "@abseil-cpp//absl/algorithm:container",
         "@eigen",
     ] + select({
         ":fftx_disabled": [],
