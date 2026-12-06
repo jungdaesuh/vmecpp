@@ -4,6 +4,8 @@
 """NESTOR vacuum overhaul: threading, lasym, axisymmetric and current parity."""
 
 import ctypes
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -114,8 +116,42 @@ def test_multigrid_free_boundary_vacuum_team_rebuild():
     _assert_output_parity(actual, reference, vmec_input)
 
 
+def _core_links_openblas() -> bool:
+    """Return True if the loaded libvmecpp_core.so links OpenBLAS."""
+    if sys.platform != "linux":
+        return False
+    maps_path = Path("/proc/self/maps")
+    if not maps_path.exists():
+        return False
+    core_paths = sorted(
+        {
+            parts[5]
+            for line in maps_path.read_text().splitlines()
+            if "libvmecpp_core.so" in line
+            and len(parts := line.split(maxsplit=5)) == 6
+        }
+    )
+    for core_path in core_paths:
+        try:
+            proc = subprocess.run(
+                ["ldd", core_path],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            return False
+        if "openblas" in proc.stdout.lower():
+            return True
+    return False
+
+
 def test_openblas_thread_count_preserved():
     """The OpenBLAS thread guard restores the caller's previous thread count."""
+    if not _core_links_openblas():
+        pytest.skip(
+            "vmecpp core is built without OpenBLAS/LAPACK (VMECPP_USE_LAPACK=OFF)"
+        )
     try:
         lib = ctypes.CDLL("libopenblas.so.0")
     except OSError as exc:

@@ -467,8 +467,15 @@ TEST_P(FusedVsLegacyParityTest, MatchesMatrixAndSolutionMultiThread) {
     const int kSignOfJacobian = -1;
     std::vector<absl::Status> statuses(num_threads);
 #ifdef _OPENMP
+    const int prev_dynamic = omp_get_dynamic();
+    omp_set_dynamic(0);
+    int granted_threads = 0;
 #pragma omp parallel num_threads(num_threads)
     {
+#pragma omp single
+      {
+        granted_threads = omp_get_num_threads();
+      }
       const int tid = omp_get_thread_num();
       auto st = nestors[tid]->update(
           rCC, rSS, rSC, rCS, zSC, zCS, zCC, zSS, kSignOfJacobian, axis_r,
@@ -476,6 +483,8 @@ TEST_P(FusedVsLegacyParityTest, MatchesMatrixAndSolutionMultiThread) {
           /*ivacskip=*/0, checkpoint, /*at_checkpoint_iteration=*/false);
       statuses[tid] = st.status();
     }
+    omp_set_dynamic(prev_dynamic);
+    EXPECT_EQ(granted_threads, num_threads);
 #else
     // Single-threaded build fallback: run with 1 thread.
     tps.resize(1);

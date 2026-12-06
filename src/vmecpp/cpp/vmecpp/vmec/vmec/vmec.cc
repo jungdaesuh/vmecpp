@@ -661,28 +661,29 @@ void Vmec::SetupVacuumSolvers() {
   }
   // A rebuild happens only between multigrid steps, where the first vacuum
   // solve is a full update, so no state of the previous solvers is needed.
-  vac_num_threads_ = vac_num_threads;
-
   // Destroy existing vacuum solvers before replacing tp_vac_ or resizing
   // vacuum_reduce_slots_, because solvers hold references/spans to both.
+  // Reset vac_num_threads_ to 0 until allocation succeeds so a thrown
+  // exception cannot leave vac_num_threads_ matching a partially built team.
   fb_vac_.clear();
   tp_vac_.clear();
+  vac_num_threads_ = 0;
 
-  // Fused runs only reduce bvecShare (vac_num_threads_ * bvecShare.size()) and
-  // Nestor/OnlyCoils scalars (2 * vac_num_threads_ + 2). Legacy checkpoint
+  // Fused runs only reduce bvecShare (vac_num_threads * bvecShare.size()) and
+  // Nestor/OnlyCoils scalars (2 * vac_num_threads + 2). Legacy checkpoint
   // BuildMatrix() lazily allocates its own matrix reduction buffer.
   const Eigen::Index min_reduce_slots = std::max<Eigen::Index>(
-      static_cast<Eigen::Index>(vac_num_threads_) * bvecShare.size(),
-      static_cast<Eigen::Index>(2) * vac_num_threads_ + 2);
+      static_cast<Eigen::Index>(vac_num_threads) * bvecShare.size(),
+      static_cast<Eigen::Index>(2) * vac_num_threads + 2);
   vacuum_reduce_slots_.setZero(min_reduce_slots);
 
-  tp_vac_.resize(vac_num_threads_);
-  fb_vac_.resize(vac_num_threads_);
+  tp_vac_.resize(vac_num_threads);
+  fb_vac_.resize(vac_num_threads);
 
-  for (int vac_thread_id = 0; vac_thread_id < vac_num_threads_;
+  for (int vac_thread_id = 0; vac_thread_id < vac_num_threads;
        ++vac_thread_id) {
     tp_vac_[vac_thread_id] = std::make_unique<TangentialPartitioning>(
-        s_.nZnT, vac_num_threads_, vac_thread_id);
+        s_.nZnT, vac_num_threads, vac_thread_id);
 
     if (indata_.free_boundary_method == FreeBoundaryMethod::NESTOR) {
       fb_vac_[vac_thread_id] = std::make_unique<Nestor>(
@@ -713,6 +714,7 @@ void Vmec::SetupVacuumSolvers() {
                                  "' not implemented yet");
     }  // indata_.free_boundary_method
   }  // vac_thread_id
+  vac_num_threads_ = vac_num_threads;
 }  // SetupVacuumSolvers
 
 // initialize_radial quantities, return true if a checkpoint was reached

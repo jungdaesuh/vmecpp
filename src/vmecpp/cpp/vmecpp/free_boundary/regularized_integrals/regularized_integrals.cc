@@ -624,71 +624,75 @@ void RegularizedIntegrals::updateFused(
         const double auv_p = sg_.auv[klpRel];
         const double avv_p = sg_.avv[klpRel];
 
-        const double* __restrict__ gsave_p = gsave.data();
-        const double* __restrict__ dsave_p = dsave.data();
-        const double* __restrict__ rcos_p = sg_.rcosuv.data();
-        const double* __restrict__ rsin_p = sg_.rsinuv.data();
-        const double* __restrict__ tanv_p = tanv.data();
-        const double* __restrict__ tanv2_p = tanv2_.data();
-        double* __restrict__ gstore_p = gstore.data();
-        double* __restrict__ gp_p = gp;
+        // Scope __restrict__ aliases to the l-loop so their lifetime ends
+        // before the kink and defect corrections update gp/gstore directly.
+        {
+          const double* __restrict__ gsave_p = gsave.data();
+          const double* __restrict__ dsave_p = dsave.data();
+          const double* __restrict__ rcos_p = sg_.rcosuv.data();
+          const double* __restrict__ rsin_p = sg_.rsinuv.data();
+          const double* __restrict__ tanv_p = tanv.data();
+          const double* __restrict__ tanv2_p = tanv2_.data();
+          double* __restrict__ gstore_p = gstore.data();
+          double* __restrict__ gp_p = gp;
 
-        for (int l = 0; l < s_.nThetaEven; ++l) {
-          const int delta_l = (l >= lp) ? (l - lp) : (l - lp + s_.nThetaEven);
-          const double tu = tanu[delta_l];
-          const double tu2 = tanu2_[delta_l];
-          const double guu_tu2 = guu_p * tu2;
-          const double guv_tu = guv_p * tu;
-          const double auu_tu2 = auu_p * tu2;
-          const double auv_tu = auv_p * tu;
+          for (int l = 0; l < s_.nThetaEven; ++l) {
+            const int delta_l = (l >= lp) ? (l - lp) : (l - lp + s_.nThetaEven);
+            const double tu = tanu[delta_l];
+            const double tu2 = tanu2_[delta_l];
+            const double guu_tu2 = guu_p * tu2;
+            const double guv_tu = guv_p * tu;
+            const double auu_tu2 = auu_p * tu2;
+            const double auv_tu = auv_p * tu;
 
-          const int kl_base = l * s_.nZeta;
-          const int k_hi_start = (l == lp) ? (kp + 1) : kp;
+            const int kl_base = l * s_.nZeta;
+            const int k_hi_start = (l == lp) ? (kp + 1) : kp;
 
-          for (int k = 0; k < kp; ++k) {
-            const int dk = k - kp + s_.nZeta;
-            const double tv = tanv_p[dk];
-            const double tv2 = tanv2_p[dk];
-            const double ga1_raw = guu_tu2 + guv_tu * tv + gvv_p * tv2;
-            const double ga2_raw = auu_tu2 + auv_tu * tv + avv_p * tv2;
-            const double ga1 = 1.0 / std::sqrt(ga1_raw);
-            const double ga1_ga2 = ga2_raw * (ga1 * (ga1 * ga1));
+            for (int k = 0; k < kp; ++k) {
+              const int dk = k - kp + s_.nZeta;
+              const double tv = tanv_p[dk];
+              const double tv2 = tanv2_p[dk];
+              const double ga1_raw = guu_tu2 + guv_tu * tv + gvv_p * tv2;
+              const double ga2_raw = auu_tu2 + auv_tu * tv + avv_p * tv2;
+              const double ga1 = 1.0 / std::sqrt(ga1_raw);
+              const double ga1_ga2 = ga2_raw * (ga1 * (ga1 * ga1));
 
-            const int kl = kl_base + k;
-            const double denom =
-                gsave_p[kl] - 2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]);
-            const double htemp = 1.0 / std::sqrt(denom);
-            const double ftemp = htemp * htemp;
-            gp_p[kl] += twopidivnfp *
-                        (htemp * ftemp *
-                             (rcos_p[kl] * sxsave + rsin_p[kl] * sysave +
-                              dsave_p[kl]) -
-                         ga1_ga2);
-            gstore_p[kl] += bexni * twopidivnfp * (htemp - ga1);
-          }  // k < kp
+              const int kl = kl_base + k;
+              const double denom =
+                  gsave_p[kl] - 2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]);
+              const double htemp = 1.0 / std::sqrt(denom);
+              const double ftemp = htemp * htemp;
+              gp_p[kl] += twopidivnfp *
+                          (htemp * ftemp *
+                               (rcos_p[kl] * sxsave + rsin_p[kl] * sysave +
+                                dsave_p[kl]) -
+                           ga1_ga2);
+              gstore_p[kl] += bexni * twopidivnfp * (htemp - ga1);
+            }  // k < kp
 
-          for (int k = k_hi_start; k < s_.nZeta; ++k) {
-            const int dk = k - kp;
-            const double tv = tanv_p[dk];
-            const double tv2 = tanv2_p[dk];
-            const double ga1_raw = guu_tu2 + guv_tu * tv + gvv_p * tv2;
-            const double ga2_raw = auu_tu2 + auv_tu * tv + avv_p * tv2;
-            const double ga1 = 1.0 / std::sqrt(ga1_raw);
-            const double ga1_ga2 = ga2_raw * (ga1 * (ga1 * ga1));
+            for (int k = k_hi_start; k < s_.nZeta; ++k) {
+              const int dk = k - kp;
+              const double tv = tanv_p[dk];
+              const double tv2 = tanv2_p[dk];
+              const double ga1_raw = guu_tu2 + guv_tu * tv + gvv_p * tv2;
+              const double ga2_raw = auu_tu2 + auv_tu * tv + avv_p * tv2;
+              const double ga1 = 1.0 / std::sqrt(ga1_raw);
+              const double ga1_ga2 = ga2_raw * (ga1 * (ga1 * ga1));
 
-            const int kl = kl_base + k;
-            const double denom =
-                gsave_p[kl] - 2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]);
-            const double htemp = 1.0 / std::sqrt(denom);
-            const double ftemp = htemp * htemp;
-            gp_p[kl] += twopidivnfp *
-                        (htemp * ftemp *
-                             (rcos_p[kl] * sxsave + rsin_p[kl] * sysave +
-                              dsave_p[kl]) -
-                         ga1_ga2);
-            gstore_p[kl] += bexni * twopidivnfp * (htemp - ga1);
-          }  // k >= k_hi_start
-        }  // l
+              const int kl = kl_base + k;
+              const double denom =
+                  gsave_p[kl] - 2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]);
+              const double htemp = 1.0 / std::sqrt(denom);
+              const double ftemp = htemp * htemp;
+              gp_p[kl] += twopidivnfp *
+                          (htemp * ftemp *
+                               (rcos_p[kl] * sxsave + rsin_p[kl] * sysave +
+                                dsave_p[kl]) -
+                           ga1_ga2);
+              gstore_p[kl] += bexni * twopidivnfp * (htemp - ga1);
+            }  // k >= k_hi_start
+          }  // l
+        }
 
         // Kink corrections on u - u' = pi and v - v' = pi (#1070).
         {

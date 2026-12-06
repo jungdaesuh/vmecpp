@@ -944,7 +944,8 @@ void LaplaceSolver::BuildMatrix() {
   const int mnpd_dim = s_.lasym ? 2 * mnpd : mnpd;
   EnsureLegacyAmats();
 
-  const int matrix_size = mnpd_dim * mnpd_dim;
+  const std::size_t matrix_size =
+      static_cast<std::size_t>(mnpd_dim) * static_cast<std::size_t>(mnpd_dim);
   const int num_threads = tp_.get_num_threads();
   const int thread_id = tp_.get_thread_id();
   const std::size_t needed =
