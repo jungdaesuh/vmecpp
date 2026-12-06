@@ -63,9 +63,6 @@ class ToroidalFftPlans {
   // Number of poloidal modes (set at construction).
   int mpol;
 
-  // Legacy FFTX batch size kept so existing tests/benchmarks compile.
-  static constexpr int kBatch = 12;
-
   bool kernels_available() const { return plan_ != nullptr && n >= 2; }
 
   // Batched synthesis. X is [nhalf, n_batch] (X[i * n_batch + j]); out is
