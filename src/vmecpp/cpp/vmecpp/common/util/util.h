@@ -35,6 +35,39 @@ namespace vmecpp {
 using RowMatrixXd =
     Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
+// Folds one contribution per thread into a shared total: every thread writes
+// its own row of `m_slots`, then a single thread sums the rows in thread order.
+//
+// A critical section admits the threads in whichever order they arrive, so the
+// floating-point sum it produces varies from run to run. The order here is the
+// thread id, so the total is the same on every run at a given thread count.
+//
+// Every thread of the team must call this with the same arguments. The barrier
+// that ends the fold publishes `m_total`, so no further barrier is needed
+// before reading it.
+inline void SumOverThreads(const double *contribution, int width, int thread_id,
+                           int num_threads, double *m_slots, double *m_total) {
+  double *row = m_slots + thread_id * width;
+  for (int i = 0; i < width; ++i) {
+    row[i] = contribution[i];
+  }
+#ifdef _OPENMP
+#pragma omp barrier
+#pragma omp single
+#endif  // _OPENMP
+  {
+    for (int i = 0; i < width; ++i) {
+      m_total[i] = 0.0;
+    }
+    for (int t = 0; t < num_threads; ++t) {
+      const double *slot = m_slots + t * width;
+      for (int i = 0; i < width; ++i) {
+        m_total[i] += slot[i];
+      }
+    }
+  }
+}
+
 inline Eigen::VectorXd ToEigenVector(const std::vector<double> &v) {
   return Eigen::Map<const Eigen::VectorXd>(v.data(),
                                            static_cast<Eigen::Index>(v.size()));
@@ -149,7 +182,14 @@ enum class VmecStatus : std::uint8_t {
   // no fatal error but convergence was not reached
   NORMAL_TERMINATION = 0,
   BAD_JACOBIAN = 1,
+  // the iteration callback stopped the run before convergence; more_iter_flag
+  // in VMEC 8.52
+  MORE_ITERATIONS_NEEDED = 2,  // NOLINT(readability-identifier-naming)
   JACOBIAN_75_TIMES_BAD = 4,
+  // A physical inconsistency was detected deep in the MHD model (e.g. a
+  // degenerate flux-surface geometry or a free-boundary current mismatch)
+  // that the solver has no retry strategy for.
+  UNRECOVERABLE_ERROR = 5,
   // everything went well, VMEC++ converged
   SUCCESSFUL_TERMINATION = 11
 };
@@ -167,9 +207,13 @@ enum class VacuumPressureState : std::int8_t {
   // process of reducing rCon0,zCon0 *= 0.9;
   kInitialized = 1,
 
-  // vacuum pressure turned on
-  // in the process of reducing rCon0,zCon0 *= 0.9;
-  kActive = 2
+  // vacuum pressure turned on, R and Z force residuals still above 1e-3
+  // full vacuum update in every iteration; ivac == 2 in VMEC 8.52
+  kActive = 2,
+
+  // vacuum pressure turned on, R and Z force residuals below 1e-3
+  // vacuum update every nvacskip iterations; ivac > 2 in VMEC 8.52
+  kSettled = 3
 };
 
 int VmecStatusCode(const VmecStatus vmec_status);
@@ -233,9 +277,20 @@ void TridiagonalSolveOpenMP(
 // ----------------------
 // VMEC-specific
 
-// Compute the maximum allowed number of threads for a VMEC++ run with given
-// radial resolution and adjust the number of OpenMP threads accordingly.
+// Compute the number of threads for the radial solve at the given radial
+// resolution. The count is passed to the parallel region as a num_threads
+// clause; the process-wide OpenMP thread count is left alone.
 int vmec_adjust_num_threads(int max_threads, int num_surfaces_to_distribute);
+
+// Number of threads the OpenMP runtime grants a parallel region that requests
+// requested_threads from the calling context. OMP_THREAD_LIMIT and the active
+// nesting levels can make it smaller than the request; without OpenMP it is 1.
+int GrantedThreads(int requested_threads);
+
+// Initializes absl logging for the standalone and Python entry points: all
+// messages down to INFO go to stderr as plain text, without prefixes.
+// Must be called once, before any logging.
+void InitializeUserLogging();
 
 }  // namespace vmecpp
 

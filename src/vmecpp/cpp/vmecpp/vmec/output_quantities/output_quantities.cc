@@ -6,12 +6,14 @@
 
 #include <Eigen/Dense>  // VectorXd
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "H5Cpp.h"
 #include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "util/hdf5_io/hdf5_io.h"
 #include "util/testing/numerical_comparison_lib.h"
 #include "vmecpp/common/util/util.h"
@@ -24,6 +26,18 @@ using testing::IsCloseRelAbs;
 using testing::IsVectorCloseRelAbs;
 
 namespace {
+double HalfGridRadialDerivative(double inner, double outer, double sqrt_s_inner,
+                                double sqrt_s_outer, double sqrt_s_full,
+                                double inverse_delta_s, bool odd) {
+  if (!odd) {
+    return (outer - inner) * inverse_delta_s;
+  }
+  const double q_inner = inner / sqrt_s_inner;
+  const double q_outer = outer / sqrt_s_outer;
+  return (q_outer - q_inner) * inverse_delta_s * sqrt_s_full +
+         0.25 * (q_inner + q_outer) / sqrt_s_full;
+}
+
 // Return the input vector if non-empty, else a 1-element
 // vector containing val (it's a common initialization pattern used below).
 VectorXd NonEmptyVectorOr(const Eigen::VectorXd& vec, const double val) {
@@ -33,6 +47,71 @@ VectorXd NonEmptyVectorOr(const Eigen::VectorXd& vec, const double val) {
     return VectorXd::Constant(1, val);
   }
 }  // NonEmptyVectorOr
+
+// Fill the axis and the boundary entry of a full-grid radial profile by linear
+// extrapolation from the two interior surfaces next to each end, reading only
+// interior values. At ns == 3 there is one interior surface and both ends take
+// its value.
+void ExtrapolateFullGridEnds(int ns, VectorXd& m_profile) {
+  if (ns < 4) {
+    const double interior = m_profile[1];
+    m_profile[0] = interior;
+    m_profile[ns - 1] = interior;
+    return;
+  }
+
+  const double axis = 2.0 * m_profile[1] - m_profile[2];
+  const double boundary = 2.0 * m_profile[ns - 2] - m_profile[ns - 3];
+  m_profile[0] = axis;
+  m_profile[ns - 1] = boundary;
+}  // ExtrapolateFullGridEnds
+
+// ExtrapolateFullGridEnds for a full-grid field of ns surfaces of n_znt
+// tangential points.
+void ExtrapolateFullGridEnds(int ns, int n_znt, vmecpp::RowMatrixXd& m_field) {
+  for (int kl = 0; kl < n_znt; ++kl) {
+    if (ns < 4) {
+      const double interior = m_field(1 * n_znt + kl);
+      m_field(0 * n_znt + kl) = interior;
+      m_field((ns - 1) * n_znt + kl) = interior;
+      continue;
+    }
+
+    const double axis = 2.0 * m_field(1 * n_znt + kl) - m_field(2 * n_znt + kl);
+    const double boundary =
+        2.0 * m_field((ns - 2) * n_znt + kl) - m_field((ns - 3) * n_znt + kl);
+    m_field(0 * n_znt + kl) = axis;
+    m_field((ns - 1) * n_znt + kl) = boundary;
+  }  // kl
+}  // ExtrapolateFullGridEnds
+
+// Fill the axis and the boundary column of a Fourier coefficient stored as one
+// row of ns full-grid columns per mode, reading interior columns only. The
+// axis column is written for m <= 1 and left at zero otherwise. At ns == 3 the
+// axis column is also the third-from-last column, and the single interior
+// column supplies both ends.
+void ExtrapolateFullGridEnds(int ns, const Eigen::VectorXi& xm,
+                             vmecpp::RowMatrixXd& m_coefficients) {
+  const int num_modes = static_cast<int>(m_coefficients.rows());
+  for (int mn = 0; mn < num_modes; ++mn) {
+    if (ns < 4) {
+      const double interior = m_coefficients(mn, 1);
+      if (xm[mn] <= 1) {
+        m_coefficients(mn, 0) = interior;
+      }
+      m_coefficients(mn, ns - 1) = interior;
+      continue;
+    }
+
+    const double axis = 2.0 * m_coefficients(mn, 1) - m_coefficients(mn, 2);
+    const double boundary =
+        2.0 * m_coefficients(mn, ns - 2) - m_coefficients(mn, ns - 3);
+    if (xm[mn] <= 1) {
+      m_coefficients(mn, 0) = axis;
+    }
+    m_coefficients(mn, ns - 1) = boundary;
+  }  // mn
+}  // ExtrapolateFullGridEnds
 }  // namespace
 
 // Shorthands for the calls required to read/write data members from/to HDF5
@@ -51,11 +130,17 @@ VectorXd NonEmptyVectorOr(const Eigen::VectorXd& vec, const double val) {
     ReadH5Dataset(m_obj.x, absl::StrFormat("%s/%s", H5key, old_name), \
                   from_file);                                         \
   }
+// Read a field that files written before it existed do not carry.
+#define READMEMBER_OPTIONAL(x)                                     \
+  if (from_file.nameExists(absl::StrFormat("%s/%s", H5key, #x))) { \
+    READMEMBER(x);                                                 \
+  }
 
 // Write object to the specified HDF5 file, under key "vmecinternalresults".
 absl::Status vmecpp::VmecInternalResults::WriteTo(H5::H5File& file) const {
   file.createGroup(H5key);
   WRITEMEMBER(sign_of_jacobian);
+  WRITEMEMBER(lamscale);
   WRITEMEMBER(num_full);
   WRITEMEMBER(num_half);
   WRITEMEMBER(nZnT_reduced);
@@ -125,6 +210,11 @@ absl::Status vmecpp::VmecInternalResults::WriteTo(H5::H5File& file) const {
 absl::Status vmecpp::VmecInternalResults::LoadInto(
     vmecpp::VmecInternalResults& m_obj, H5::H5File& from_file) {
   READMEMBER(sign_of_jacobian);
+  if (from_file.nameExists(absl::StrFormat("%s/%s", H5key, "lamscale"))) {
+    READMEMBER(lamscale);
+  } else {
+    m_obj.lamscale = 1.0;
+  }
   READMEMBER(num_full);
   READMEMBER(num_half);
   READMEMBER(nZnT_reduced);
@@ -357,8 +447,8 @@ absl::Status vmecpp::MercierStabilityIntermediateQuantities::WriteTo(
   WRITEMEMBER(s);
   WRITEMEMBER(shear);
   WRITEMEMBER(vpp);
-  WRITEMEMBER(d_pressure_d_s);
-  WRITEMEMBER(d_toroidal_current_d_s);
+  WRITEMEMBER(d_pressure_d_phi);
+  WRITEMEMBER(d_toroidal_current_d_phi);
   WRITEMEMBER(phip_realH);
   WRITEMEMBER(phip_realF);
   WRITEMEMBER(vp_real);
@@ -379,8 +469,8 @@ absl::Status vmecpp::MercierStabilityIntermediateQuantities::LoadInto(
   READMEMBER(s);
   READMEMBER(shear);
   READMEMBER(vpp);
-  READMEMBER(d_pressure_d_s);
-  READMEMBER(d_toroidal_current_d_s);
+  READMEMBER(d_pressure_d_phi);
+  READMEMBER(d_toroidal_current_d_phi);
   READMEMBER(phip_realH);
   READMEMBER(phip_realF);
   READMEMBER(vp_real);
@@ -402,12 +492,12 @@ absl::Status vmecpp::MercierFileContents::WriteTo(H5::H5File& file) const {
   WRITEMEMBER(toroidal_flux);
   WRITEMEMBER(iota);
   WRITEMEMBER(shear);
-  WRITEMEMBER(d_volume_d_s);
+  WRITEMEMBER(d_volume_d_phi);
   WRITEMEMBER(well);
   WRITEMEMBER(toroidal_current);
-  WRITEMEMBER(d_toroidal_current_d_s);
+  WRITEMEMBER(d_toroidal_current_d_volume);
   WRITEMEMBER(pressure);
-  WRITEMEMBER(d_pressure_d_s);
+  WRITEMEMBER(d_pressure_d_volume);
   WRITEMEMBER(DMerc);
   WRITEMEMBER(Dshear);
   WRITEMEMBER(Dwell);
@@ -422,12 +512,12 @@ absl::Status vmecpp::MercierFileContents::LoadInto(MercierFileContents& m_obj,
   READMEMBER(toroidal_flux);
   READMEMBER(iota);
   READMEMBER(shear);
-  READMEMBER(d_volume_d_s);
+  READMEMBER(d_volume_d_phi);
   READMEMBER(well);
   READMEMBER(toroidal_current);
-  READMEMBER(d_toroidal_current_d_s);
+  READMEMBER(d_toroidal_current_d_volume);
   READMEMBER(pressure);
-  READMEMBER(d_pressure_d_s);
+  READMEMBER(d_pressure_d_volume);
   READMEMBER(DMerc);
   READMEMBER(Dshear);
   READMEMBER(Dwell);
@@ -736,6 +826,47 @@ absl::Status vmecpp::Threed1AxisGeometry::LoadInto(Threed1AxisGeometry& m_obj,
   return absl::OkStatus();
 }
 
+absl::Status vmecpp::Threed1FreeBoundary::WriteTo(H5::H5File& file) const {
+  file.createGroup(this->H5key);
+  WRITEMEMBER(rb);
+  WRITEMEMBER(phib);
+  WRITEMEMBER(zb);
+  WRITEMEMBER(bsqmhdi);
+  WRITEMEMBER(bsqvaci);
+  WRITEMEMBER(bsqmhdf);
+  WRITEMEMBER(bsqvacf);
+  WRITEMEMBER(bredge);
+  WRITEMEMBER(bpedge);
+  WRITEMEMBER(bzedge);
+  WRITEMEMBER(brv);
+  WRITEMEMBER(bphiv);
+  WRITEMEMBER(bzv);
+
+  return absl::OkStatus();
+}
+
+absl::Status vmecpp::Threed1FreeBoundary::LoadInto(Threed1FreeBoundary& m_obj,
+                                                   H5::H5File& from_file) {
+  // Files written before this group existed do not have it.
+  if (H5Lexists(from_file.getId(), H5key, 0) != 1) {
+    return absl::OkStatus();
+  }
+  READMEMBER(rb);
+  READMEMBER(phib);
+  READMEMBER(zb);
+  READMEMBER(bsqmhdi);
+  READMEMBER(bsqvaci);
+  READMEMBER(bsqmhdf);
+  READMEMBER(bsqvacf);
+  READMEMBER(bredge);
+  READMEMBER(bpedge);
+  READMEMBER(bzedge);
+  READMEMBER(brv);
+  READMEMBER(bphiv);
+  READMEMBER(bzv);
+  return absl::OkStatus();
+}
+
 absl::Status vmecpp::Threed1Betas::WriteTo(H5::H5File& file) const {
   file.createGroup(this->H5key);
   WRITEMEMBER(betatot);
@@ -805,7 +936,9 @@ absl::Status vmecpp::WOutFileContents::WriteTo(H5::H5File& file) const {
   file.createGroup(this->H5key);
 
   WRITEMEMBER(version_);
-  // TODO(jurasic) input_extension
+  // input_extension is deliberately absent: it names the Fortran INDATA file a
+  // run came from, and VMEC++ runs from JSON. WOutFileContents sets it to the
+  // empty string for the same reason.
   WRITEMEMBER(signgs);
   WRITEMEMBER(gamma);
   WRITEMEMBER(pcurr_type);
@@ -877,9 +1010,7 @@ absl::Status vmecpp::WOutFileContents::WriteTo(H5::H5File& file) const {
   WRITEMEMBER(phips);
   WRITEMEMBER(over_r);
   WRITEMEMBER(jdotb);
-  // TODO(jurasic) We will deprecate HDF5 soon, regenerate large_cpp_tests
-  // reference files with all quantities once that is done
-  //  WRITEMEMBER(bdotb);
+  WRITEMEMBER(bdotb);
   WRITEMEMBER(bdotgradv);
   WRITEMEMBER(DMerc);
   WRITEMEMBER(DShear);
@@ -889,6 +1020,8 @@ absl::Status vmecpp::WOutFileContents::WriteTo(H5::H5File& file) const {
   WRITEMEMBER(equif);
   WRITEMEMBER(curlabel);
   WRITEMEMBER(potvac);
+  WRITEMEMBER(xmpot);
+  WRITEMEMBER(xnpot);
   WRITEMEMBER(xm);
   WRITEMEMBER(xn);
   WRITEMEMBER(xm_nyq);
@@ -904,9 +1037,10 @@ absl::Status vmecpp::WOutFileContents::WriteTo(H5::H5File& file) const {
   WRITEMEMBER(bsubumnc);
   WRITEMEMBER(bsubvmnc);
   WRITEMEMBER(bsubsmns);
-  WRITEMEMBER(bsubsmns_full);
   WRITEMEMBER(bsupumnc);
   WRITEMEMBER(bsupvmnc);
+  WRITEMEMBER(currumnc);
+  WRITEMEMBER(currvmnc);
   WRITEMEMBER(raxis_cs);
   WRITEMEMBER(zaxis_cc);
   WRITEMEMBER(rmns);
@@ -918,9 +1052,10 @@ absl::Status vmecpp::WOutFileContents::WriteTo(H5::H5File& file) const {
   WRITEMEMBER(bsubumns);
   WRITEMEMBER(bsubvmns);
   WRITEMEMBER(bsubsmnc);
-  WRITEMEMBER(bsubsmnc_full);
   WRITEMEMBER(bsupumns);
   WRITEMEMBER(bsupvmns);
+  WRITEMEMBER(currumns);
+  WRITEMEMBER(currvmns);
 
   return absl::OkStatus();
 }
@@ -937,7 +1072,7 @@ absl::Status vmecpp::WOutFileContents::LoadInto(WOutFileContents& m_obj,
                   from_file);
     m_obj.version_ = std::stod(version_str);
   }
-  // TODO(jurasic) input_extension
+  // input_extension is not written; see WriteTo
   READMEMBER_COMPAT(signgs, "sign_of_jacobian");
   READMEMBER(gamma);
   READMEMBER(pcurr_type);
@@ -961,15 +1096,11 @@ absl::Status vmecpp::WOutFileContents::LoadInto(WOutFileContents& m_obj,
   READMEMBER_COMPAT(niter, "maximum_iterations");
   READMEMBER(lfreeb);
   READMEMBER(mgrid_file);
-  // Compatibility with HDF5 files that do not have the nextcur and extcur
-  // fields yet (before v0.3.3)
-  if (m_obj.lfreeb) {
-    READMEMBER(nextcur);
-    READMEMBER(extcur);
-  } else {
-    m_obj.nextcur = 0;
-    m_obj.extcur = Eigen::Vector<double, 0>::Zero();
-  }
+  READMEMBER(extcur);
+  // Files written before v0.3.3 carry no nextcur, the number of extcur
+  // entries.
+  m_obj.nextcur = static_cast<int>(m_obj.extcur.size());
+  READMEMBER_OPTIONAL(nextcur);
   READMEMBER(mgrid_mode);
   READMEMBER(wb);
   READMEMBER(wp);
@@ -1041,9 +1172,8 @@ absl::Status vmecpp::WOutFileContents::LoadInto(WOutFileContents& m_obj,
     ReadHalfGridCompat(m_obj.over_r, "overr");
   }
   READMEMBER(jdotb);
-  // TODO(jurasic) We will deprecate HDF5 soon, regenerate large_cpp_tests
-  // reference files with all quantities once that is done
-  //  READMEMBER(bdotb);
+  // Files written before bdotb was serialized carry no such dataset.
+  READMEMBER_OPTIONAL(bdotb);
   READMEMBER(bdotgradv);
   READMEMBER(DMerc);
   READMEMBER_COMPAT(DShear, "Dshear");
@@ -1053,6 +1183,8 @@ absl::Status vmecpp::WOutFileContents::LoadInto(WOutFileContents& m_obj,
   READMEMBER(equif);
   READMEMBER(curlabel);
   READMEMBER(potvac);
+  READMEMBER_OPTIONAL(xmpot);
+  READMEMBER_OPTIONAL(xnpot);
   READMEMBER(xm);
   READMEMBER(xn);
   READMEMBER(xm_nyq);
@@ -1103,9 +1235,14 @@ absl::Status vmecpp::WOutFileContents::LoadInto(WOutFileContents& m_obj,
   ReadAndTransposePadHalfGrid2D(m_obj.bsubumnc, "bsubumnc", m_obj.mnmax_nyq);
   ReadAndTransposePadHalfGrid2D(m_obj.bsubvmnc, "bsubvmnc", m_obj.mnmax_nyq);
   ReadAndTransposePadHalfGrid2D(m_obj.bsubsmns, "bsubsmns", m_obj.mnmax_nyq);
-  READMEMBER(bsubsmns_full);
   ReadAndTransposePadHalfGrid2D(m_obj.bsupumnc, "bsupumnc", m_obj.mnmax_nyq);
   ReadAndTransposePadHalfGrid2D(m_obj.bsupvmnc, "bsupvmnc", m_obj.mnmax_nyq);
+  if (from_file.nameExists(absl::StrFormat("%s/currumnc", H5key))) {
+    ReadAndTranspose2D(m_obj.currumnc, "currumnc");
+  }
+  if (from_file.nameExists(absl::StrFormat("%s/currvmnc", H5key))) {
+    ReadAndTranspose2D(m_obj.currvmnc, "currvmnc");
+  }
   READMEMBER_COMPAT(raxis_cs, "raxis_s");
   READMEMBER_COMPAT(zaxis_cc, "zaxis_c");
   ReadAndTranspose2D(m_obj.rmns, "rmns");
@@ -1117,9 +1254,14 @@ absl::Status vmecpp::WOutFileContents::LoadInto(WOutFileContents& m_obj,
   ReadAndTransposePadHalfGrid2D(m_obj.bsubumns, "bsubumns", m_obj.mnmax_nyq);
   ReadAndTransposePadHalfGrid2D(m_obj.bsubvmns, "bsubvmns", m_obj.mnmax_nyq);
   ReadAndTransposePadHalfGrid2D(m_obj.bsubsmnc, "bsubsmnc", m_obj.mnmax_nyq);
-  READMEMBER(bsubsmnc_full);
   ReadAndTransposePadHalfGrid2D(m_obj.bsupumns, "bsupumns", m_obj.mnmax_nyq);
   ReadAndTransposePadHalfGrid2D(m_obj.bsupvmns, "bsupvmns", m_obj.mnmax_nyq);
+  if (from_file.nameExists(absl::StrFormat("%s/currumns", H5key))) {
+    ReadAndTranspose2D(m_obj.currumns, "currumns");
+  }
+  if (from_file.nameExists(absl::StrFormat("%s/currvmns", H5key))) {
+    ReadAndTranspose2D(m_obj.currvmns, "currvmns");
+  }
 
   return absl::OkStatus();
 }
@@ -1127,10 +1269,7 @@ absl::Status vmecpp::WOutFileContents::LoadInto(WOutFileContents& m_obj,
 #undef WRITEMEMBER
 #undef READMEMBER
 
-absl::Status vmecpp::OutputQuantities::Save(
-    const std::filesystem::path& path) const {
-  H5::H5File file(path, H5F_ACC_TRUNC);
-
+absl::Status vmecpp::OutputQuantities::WriteTo(H5::H5File& file) const {
   absl::Status status;
 
   status = vmec_internal_results.WriteTo(file);
@@ -1208,6 +1347,11 @@ absl::Status vmecpp::OutputQuantities::Save(
     return status;
   }
 
+  status = threed1_free_boundary.WriteTo(file);
+  if (!status.ok()) {
+    return status;
+  }
+
   status = threed1_betas.WriteTo(file);
   if (!status.ok()) {
     return status;
@@ -1231,10 +1375,8 @@ absl::Status vmecpp::OutputQuantities::Save(
   return absl::OkStatus();
 }
 
-absl::StatusOr<vmecpp::OutputQuantities> vmecpp::OutputQuantities::Load(
-    const std::filesystem::path& path) {
-  H5::H5File file(path, H5F_ACC_RDONLY);
-
+absl::StatusOr<vmecpp::OutputQuantities> vmecpp::OutputQuantities::ReadFrom(
+    H5::H5File& file) {
   OutputQuantities oq;
   absl::Status status;
 
@@ -1321,6 +1463,12 @@ absl::StatusOr<vmecpp::OutputQuantities> vmecpp::OutputQuantities::Load(
     return status;
   }
 
+  status = decltype(oq.threed1_free_boundary)::LoadInto(
+      oq.threed1_free_boundary, file);
+  if (!status.ok()) {
+    return status;
+  }
+
   status = decltype(oq.threed1_betas)::LoadInto(oq.threed1_betas, file);
   if (!status.ok()) {
     return status;
@@ -1345,11 +1493,110 @@ absl::StatusOr<vmecpp::OutputQuantities> vmecpp::OutputQuantities::Load(
   return oq;
 }
 
+absl::Status vmecpp::OutputQuantities::Save(
+    const std::filesystem::path& path) const {
+  try {
+    H5::H5File file(path, H5F_ACC_TRUNC);
+    return WriteTo(file);
+  } catch (const H5::Exception& exception) {
+    return absl::InternalError(
+        absl::StrFormat("could not write '%s': %s: %s", path.string(),
+                        exception.getFuncName(), exception.getDetailMsg()));
+  }
+}
+
+absl::StatusOr<vmecpp::OutputQuantities> vmecpp::OutputQuantities::Load(
+    const std::filesystem::path& path) {
+  try {
+    H5::H5File file(path, H5F_ACC_RDONLY);
+    return ReadFrom(file);
+  } catch (const H5::Exception& exception) {
+    return absl::InternalError(
+        absl::StrFormat("could not read '%s': %s: %s", path.string(),
+                        exception.getFuncName(), exception.getDetailMsg()));
+  }
+}
+
+vmecpp::Threed1FreeBoundary vmecpp::ComputeThreed1FreeBoundary(
+    const Sizes& s, const FlowControl& fc,
+    const HandoverStorage& handover_storage,
+    const VmecInternalResults& vmec_internal_results,
+    const CylindricalComponentsOfB& b_cylindrical) {
+  Threed1FreeBoundary result;
+
+  const int num_zeta = s.nZeta;
+  // the full poloidal range of an asymmetric run, the half range otherwise
+  const int num_theta = s.nThetaEff;
+  result.rb = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.phib = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.zb = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.bsqmhdi = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.bsqvaci = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.bsqmhdf = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.bsqvacf = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.bredge = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.bpedge = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.bzedge = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.brv = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.bphiv = RowMatrixXd::Zero(num_zeta, num_theta);
+  result.bzv = RowMatrixXd::Zero(num_zeta, num_theta);
+
+  // A fixed-boundary run has no vacuum side; the arrays stay allocated and
+  // zero, as potvac does.
+  if (handover_storage.vacuum_magnetic_pressure.size() != s.nZnT) {
+    return result;
+  }
+
+  const int last_full = fc.ns - 1;
+  const int last_half = fc.ns - 2;
+  const int previous_half = fc.ns - 3;
+
+  for (int k = 0; k < num_zeta; ++k) {
+    const double zeta = 2.0 * M_PI * k / (num_zeta * s.nfp);
+    for (int l = 0; l < num_theta; ++l) {
+      // fast-poloidal within-surface index, and the fast-toroidal one Nestor
+      // hands its results back in
+      const int kl = k * s.nThetaEff + l;
+      const int lk = l * num_zeta + k;
+
+      const int boundary = last_full * s.nZnT + kl;
+      result.rb(k, l) = vmec_internal_results.r_e(boundary) +
+                        vmec_internal_results.r_o(boundary);
+      result.zb(k, l) = vmec_internal_results.z_e(boundary) +
+                        vmec_internal_results.z_o(boundary);
+      result.phib(k, l) = zeta;
+
+      result.bsqmhdi(k, l) =
+          handover_storage.initial_plasma_pressure_at_boundary[kl];
+      result.bsqvaci(k, l) =
+          handover_storage.initial_vacuum_pressure_at_boundary[lk];
+      result.bsqmhdf(k, l) = handover_storage.edge_total_pressure[kl];
+      result.bsqvacf(k, l) = handover_storage.vacuum_magnetic_pressure[lk];
+
+      // the plasma-side field lives on the half grid, so extrapolate the two
+      // outermost surfaces onto the boundary
+      result.bredge(k, l) = 1.5 * b_cylindrical.b_r(last_half, kl) -
+                            0.5 * b_cylindrical.b_r(previous_half, kl);
+      result.bpedge(k, l) = 1.5 * b_cylindrical.b_phi(last_half, kl) -
+                            0.5 * b_cylindrical.b_phi(previous_half, kl);
+      result.bzedge(k, l) = 1.5 * b_cylindrical.b_z(last_half, kl) -
+                            0.5 * b_cylindrical.b_z(previous_half, kl);
+
+      result.brv(k, l) = handover_storage.vacuum_b_r[lk];
+      result.bphiv(k, l) = handover_storage.vacuum_b_phi[lk];
+      result.bzv(k, l) = handover_storage.vacuum_b_z[lk];
+    }  // l
+  }  // k
+
+  return result;
+}  // ComputeThreed1FreeBoundary
+
 vmecpp::OutputQuantities vmecpp::ComputeOutputQuantities(
     const int sign_of_jacobian, const VmecINDATA& indata, const Sizes& s,
     const FlowControl& fc, const VmecConstants& constants,
     const FourierBasisFastPoloidal& t, const HandoverStorage& h,
     const std::string& mgrid_mode,
+    const std::vector<std::string>& coil_group_names,
     const std::vector<std::unique_ptr<RadialPartitioning>>& radial_partitioning,
     const std::vector<std::unique_ptr<FourierGeometry>>& decomposed_x,
     const std::vector<std::unique_ptr<IdealMhdModel>>& models_from_threads,
@@ -1364,6 +1611,7 @@ vmecpp::OutputQuantities vmecpp::ComputeOutputQuantities(
 
   if (vmec_status == VmecStatus::NORMAL_TERMINATION ||
       vmec_status == VmecStatus::SUCCESSFUL_TERMINATION ||
+      vmec_status == VmecStatus::MORE_ITERATIONS_NEEDED ||
       indata.return_outputs_even_if_not_converged) {
     MeshBledingBSubZeta(
         s, fc,
@@ -1415,8 +1663,18 @@ vmecpp::OutputQuantities vmecpp::ComputeOutputQuantities(
       return output_quantities;  // output_quantities partially uninitialized.
     }
 
-    // TODO(jons): optionally, re-compute B_s to solve radial force balance
-    // (lbsubs flag in Fortran VMEC)
+    // When VmecINDATA::lbsubs is true, re-derive the interior full-grid B_s
+    // (and its tangential derivatives) by solving the radial force-balance
+    // equation in spectral space. This is jxbforce.f90's `IF (lbsubs)` path
+    // and is independent of the equilibrium iteration. ExtrapolateBSubS below
+    // then fills the axis/edge entries from the corrected interior values.
+    if (indata.lbsubs) {
+      RecomputeBSubSFromRadialForceBalance(
+          s, fc, t, output_quantities.vmec_internal_results,
+          /*m_bsubs_full=*/output_quantities.bsubs_full,
+          /*m_covariant_b_derivatives=*/
+          output_quantities.covariant_b_derivatives);
+    }
 
     ExtrapolateBSubS(s, fc, /*m_bsubs_full=*/output_quantities.bsubs_full);
 
@@ -1427,7 +1685,8 @@ vmecpp::OutputQuantities vmecpp::ComputeOutputQuantities(
     output_quantities.jxbout = ComputeJxBOutputFileContents(
         s, fc, output_quantities.vmec_internal_results,
         output_quantities.bsubs_full, output_quantities.covariant_b_derivatives,
-        indata.return_outputs_even_if_not_converged, vmec_status);
+        indata.return_outputs_even_if_not_converged, vmec_status,
+        indata.lbsubs);
 
     if (checkpoint == VmecCheckpoint::JXBOUT) {
       return output_quantities;  // output_quantities partially uninitialized.
@@ -1521,24 +1780,127 @@ vmecpp::OutputQuantities vmecpp::ComputeOutputQuantities(
     // and setup a stand-alone test case to figure out what went wrong
     // and how to prevent that crash in the future.
     output_quantities.wout = ComputeWOutFileContents(
-        indata, s, t, fc, constants, h, mgrid_mode,
+        indata, s, t, fc, constants, h, mgrid_mode, coil_group_names,
         /*m_vmec_internal_results=*/output_quantities.vmec_internal_results,
-        output_quantities.bsubs_half, output_quantities.mercier,
+        output_quantities.bsubs_full, output_quantities.mercier,
         output_quantities.jxbout,
         output_quantities.threed1_first_table_intermediate,
         output_quantities.threed1_first_table,
         output_quantities.threed1_geometric_magnetic,
         output_quantities.threed1_axis, output_quantities.threed1_betas,
-        vmec_status, iter2);
-
-    // TODO(jons): freeb_data output to be implemented when free-boundary test
-    // case is set up
+        output_quantities.threed1_free_boundary, vmec_status, iter2);
   }
+
+  output_quantities.threed1_free_boundary = ComputeThreed1FreeBoundary(
+      s, fc, h, output_quantities.vmec_internal_results,
+      output_quantities.b_cylindrical);
 
   output_quantities.indata = indata;
 
   return output_quantities;
 }  // ComputeOutputQuantities
+
+namespace {
+
+// size the spectral state of results for num_full full-grid surfaces
+void AllocateStateVector(const vmecpp::Sizes& s, int num_full,
+                         vmecpp::VmecInternalResults& m_results) {
+  m_results.rmncc = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+  m_results.zmnsc = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+  m_results.lmnsc = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+  if (s.lthreed) {
+    m_results.rmnss = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+    m_results.zmncs = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+    m_results.lmncs = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+  }
+  if (s.lasym) {
+    m_results.rmnsc = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+    m_results.zmncc = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+    m_results.lmncc = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+    if (s.lthreed) {
+      m_results.rmncs = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+      m_results.zmnss = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+      m_results.lmnss = vmecpp::RowMatrixXd::Zero(num_full, s.mnsize);
+    }
+  }
+}
+
+// copy the spectral coefficients of full-grid surface jF from the thread that
+// holds it into the gathered results
+void GatherStateVectorOfSurface(const vmecpp::Sizes& s,
+                                const vmecpp::RadialPartitioning& r,
+                                const vmecpp::FourierGeometry& decomposed_x,
+                                int jF,
+                                vmecpp::VmecInternalResults& m_results) {
+  for (int n = 0; n < s.ntor + 1; ++n) {
+    for (int m = 0; m < s.mpol; ++m) {
+      const int source_index =
+          ((jF - r.nsMinF1) * s.mpol + m) * (s.ntor + 1) + n;
+      const int target_index = (jF * (s.ntor + 1) + n) * s.mpol + m;
+
+      m_results.rmncc(target_index) = decomposed_x.rmncc[source_index];
+      m_results.zmnsc(target_index) = decomposed_x.zmnsc[source_index];
+      m_results.lmnsc(target_index) = decomposed_x.lmnsc[source_index];
+      if (s.lthreed) {
+        m_results.rmnss(target_index) = decomposed_x.rmnss[source_index];
+        m_results.zmncs(target_index) = decomposed_x.zmncs[source_index];
+        m_results.lmncs(target_index) = decomposed_x.lmncs[source_index];
+      }
+      if (s.lasym) {
+        m_results.rmnsc(target_index) = decomposed_x.rmnsc[source_index];
+        m_results.zmncc(target_index) = decomposed_x.zmncc[source_index];
+        m_results.lmncc(target_index) = decomposed_x.lmncc[source_index];
+        if (s.lthreed) {
+          m_results.rmncs(target_index) = decomposed_x.rmncs[source_index];
+          m_results.zmnss(target_index) = decomposed_x.zmnss[source_index];
+          m_results.lmnss(target_index) = decomposed_x.lmnss[source_index];
+        }
+      }
+    }  // m
+  }  // n
+}
+
+}  // namespace
+
+vmecpp::VmecInternalResults vmecpp::GatherSpectralStateFromThreads(
+    const int sign_of_jacobian, const Sizes& s, const FlowControl& fc,
+    const VmecConstants& constants,
+    const std::vector<std::unique_ptr<RadialPartitioning>>& radial_partitioning,
+    const std::vector<std::unique_ptr<FourierGeometry>>& decomposed_x,
+    const std::vector<std::unique_ptr<RadialProfiles>>& radial_profiles) {
+  VmecInternalResults results;
+
+  results.sign_of_jacobian = sign_of_jacobian;
+  results.lamscale = constants.lamscale;
+  results.num_half = fc.ns - 1;
+  results.num_full = fc.ns;
+
+  results.phipF = VectorXd::Zero(results.num_full);
+  results.phipH = VectorXd::Zero(results.num_half);
+  results.iotaH = VectorXd::Zero(results.num_half);
+  AllocateStateVector(s, results.num_full, results);
+
+  const std::size_t num_threads = radial_partitioning.size();
+  for (std::size_t thread_id = 0; thread_id < num_threads; ++thread_id) {
+    const RadialPartitioning& r = *radial_partitioning[thread_id];
+    const RadialProfiles& p = *radial_profiles[thread_id];
+
+    for (int jH = r.nsMinH; jH < r.nsMaxH; ++jH) {
+      // half-grid points are overlapping --> only take unique ones !
+      if (jH < r.nsMaxH - 1 || jH == fc.ns - 2) {
+        results.phipH[jH] = p.phipH[jH - r.nsMinH];
+        results.iotaH[jH] = p.iotaH[jH - r.nsMinH];
+      }
+    }  // jH
+
+    for (int jF = r.nsMinF; jF < r.nsMaxFIncludingLcfs; ++jF) {
+      results.phipF[jF] = p.phipF[jF - r.nsMinF1];
+      GatherStateVectorOfSurface(s, r, *decomposed_x[thread_id], jF, results);
+    }  // jF
+  }  // thread_id
+
+  return results;
+}
 
 vmecpp::VmecInternalResults vmecpp::GatherDataFromThreads(
     const int sign_of_jacobian, const Sizes& s, const FlowControl& fc,
@@ -1550,6 +1912,7 @@ vmecpp::VmecInternalResults vmecpp::GatherDataFromThreads(
   VmecInternalResults results;
 
   results.sign_of_jacobian = sign_of_jacobian;
+  results.lamscale = constants.lamscale;
 
   results.num_half = fc.ns - 1;
   results.num_full = fc.ns;
@@ -1580,25 +1943,7 @@ vmecpp::VmecInternalResults vmecpp::GatherDataFromThreads(
   results.iotaH = VectorXd::Zero(results.num_half);
   results.currH = VectorXd::Zero(results.num_half);
 
-  // state vector
-  results.rmncc = RowMatrixXd::Zero(results.num_full, s.mnsize);
-  results.zmnsc = RowMatrixXd::Zero(results.num_full, s.mnsize);
-  results.lmnsc = RowMatrixXd::Zero(results.num_full, s.mnsize);
-  if (s.lthreed) {
-    results.rmnss = RowMatrixXd::Zero(results.num_full, s.mnsize);
-    results.zmncs = RowMatrixXd::Zero(results.num_full, s.mnsize);
-    results.lmncs = RowMatrixXd::Zero(results.num_full, s.mnsize);
-  }
-  if (s.lasym) {
-    results.rmnsc = RowMatrixXd::Zero(results.num_full, s.mnsize);
-    results.zmncc = RowMatrixXd::Zero(results.num_full, s.mnsize);
-    results.lmncc = RowMatrixXd::Zero(results.num_full, s.mnsize);
-    if (s.lthreed) {
-      results.rmncs = RowMatrixXd::Zero(results.num_full, s.mnsize);
-      results.zmnss = RowMatrixXd::Zero(results.num_full, s.mnsize);
-      results.lmnss = RowMatrixXd::Zero(results.num_full, s.mnsize);
-    }
-  }
+  AllocateStateVector(s, results.num_full, results);
 
   // from inv-DFTs
   results.r_e = RowMatrixXd::Zero(results.num_full, s.nZnT);
@@ -1711,46 +2056,7 @@ vmecpp::VmecInternalResults vmecpp::GatherDataFromThreads(
       results.iotaF[jF] = p.iotaF[jF - r.nsMinF1];
       results.spectral_width[jF] = p.spectral_width[jF - r.nsMinF1];
 
-      // state vector
-      for (int n = 0; n < s.ntor + 1; ++n) {
-        for (int m = 0; m < s.mpol; ++m) {
-          // FIXME(eguiraud) slow loop
-          const int source_index =
-              ((jF - nsMinF1) * s.mpol + m) * (s.ntor + 1) + n;
-          const int target_index = (jF * (s.ntor + 1) + n) * s.mpol + m;
-
-          results.rmncc(target_index) =
-              decomposed_x[thread_id]->rmncc[source_index];
-          results.zmnsc(target_index) =
-              decomposed_x[thread_id]->zmnsc[source_index];
-          results.lmnsc(target_index) =
-              decomposed_x[thread_id]->lmnsc[source_index];
-          if (s.lthreed) {
-            results.rmnss(target_index) =
-                decomposed_x[thread_id]->rmnss[source_index];
-            results.zmncs(target_index) =
-                decomposed_x[thread_id]->zmncs[source_index];
-            results.lmncs(target_index) =
-                decomposed_x[thread_id]->lmncs[source_index];
-          }
-          if (s.lasym) {
-            results.rmnsc(target_index) =
-                decomposed_x[thread_id]->rmnsc[source_index];
-            results.zmncc(target_index) =
-                decomposed_x[thread_id]->zmncc[source_index];
-            results.lmncc(target_index) =
-                decomposed_x[thread_id]->lmncc[source_index];
-            if (s.lthreed) {
-              results.rmncs(target_index) =
-                  decomposed_x[thread_id]->rmncs[source_index];
-              results.zmnss(target_index) =
-                  decomposed_x[thread_id]->zmnss[source_index];
-              results.lmnss(target_index) =
-                  decomposed_x[thread_id]->lmnss[source_index];
-            }
-          }
-        }  // m
-      }  // n
+      GatherStateVectorOfSurface(s, r, *decomposed_x[thread_id], jF, results);
 
       double unlamscale = 1.0;
       if (jF > 0) {
@@ -1762,7 +2068,18 @@ vmecpp::VmecInternalResults vmecpp::GatherDataFromThreads(
         int idx_local = (jF - nsMinF) * s.nZnT + kl;
         int idx_local1 = (jF - nsMinF1) * s.nZnT + kl;
 
-        results.bsubvF(idx_global) = m.blmn_e[idx_local] * unlamscale;
+        double blmn_e_full = m.blmn_e[idx_local];
+        if (s.lasym) {
+          // symforce splits blmn in place for the forward DFT: on the reduced
+          // theta interval, blmn_e holds the standard-parity half and
+          // blmn_asym_e the reversed-parity half; their sum restores the
+          // pre-split value (the reflected interval is left untouched).
+          const int l = kl % s.nThetaEff;
+          if (l < s.nThetaReduced) {
+            blmn_e_full += m.blmn_asym_e[idx_local];
+          }
+        }
+        results.bsubvF(idx_global) = blmn_e_full * unlamscale;
 
         // from inv-DFT
         results.r_e(idx_global) = m.r1_e[idx_local1];
@@ -1859,11 +2176,12 @@ void vmecpp::FixupPoloidalCurrent(
 
 void vmecpp::RecomputeToroidalFlux(
     const FlowControl& fc, VmecInternalResults& m_vmec_internal_results) {
-  // quadrature in radial direction
+  // radial quadrature over the half-grid dphi/ds between the two full-grid
+  // surfaces, which is exact for a linear dphi/ds
   m_vmec_internal_results.phiF[0] = 0.0;
   for (int jF = 1; jF < fc.ns; ++jF) {
     m_vmec_internal_results.phiF[jF] = m_vmec_internal_results.phiF[jF - 1] +
-                                       m_vmec_internal_results.phipF[jF - 1];
+                                       m_vmec_internal_results.phipH[jF - 1];
   }  // jF
 
   // now apply scaling
@@ -2037,10 +2355,12 @@ vmecpp::SymmetryDecomposedCovariantB vmecpp::DecomposeCovariantBBySymmetry(
     // bs_a(v,u) = .5*( bs(v,u) + bs(-v,-u) )     ! * COS(mu - nv)
     for (int jF = 0; jF < vmec_internal_results.num_full; ++jF) {
       for (int kl = 0; kl < vmec_internal_results.nZnT_reduced; ++kl) {
-        const int source_index = jF * s.nZnT + kl;
-
         const int k = kl / s.nThetaReduced;
         const int l = kl % s.nThetaReduced;
+
+        // bsubs_full is stored in the full (nThetaEff) poloidal layout, so the
+        // within-surface offset has to use nThetaEven, as for bsubu below.
+        const int source_index = jF * s.nZnT + (k * s.nThetaEven + l);
 
         const int l_reversed = (s.nThetaEven - l) % s.nThetaEven;
         const int k_reversed = (s.nZeta - k) % s.nZeta;
@@ -2051,19 +2371,19 @@ vmecpp::SymmetryDecomposedCovariantB vmecpp::DecomposeCovariantBBySymmetry(
         const int target_index = jF * vmec_internal_results.nZnT_reduced + kl;
 
         decomposed_bcov.bsubs_s(target_index) =
-            bsubs_full.bsubs_full(source_index) -
-            bsubs_full.bsubs_full(source_index_reversed);
+            0.5 * (bsubs_full.bsubs_full(source_index) -
+                   bsubs_full.bsubs_full(source_index_reversed));
         decomposed_bcov.bsubs_a(target_index) =
-            bsubs_full.bsubs_full(source_index) +
-            bsubs_full.bsubs_full(source_index_reversed);
+            0.5 * (bsubs_full.bsubs_full(source_index) +
+                   bsubs_full.bsubs_full(source_index_reversed));
       }  // kl
     }  // jF
     for (int jH = 0; jH < vmec_internal_results.num_half; ++jH) {
-      for (int kl = 0; kl < s.nZnT; ++kl) {
-        const int source_index = jH * s.nZnT + kl;
+      for (int kl = 0; kl < vmec_internal_results.nZnT_reduced; ++kl) {
+        const int k = kl / s.nThetaReduced;
+        const int l = kl % s.nThetaReduced;
 
-        const int k = kl / s.nThetaEff;
-        const int l = kl % s.nThetaEff;
+        const int source_index = jH * s.nZnT + (k * s.nThetaEven + l);
 
         const int l_reversed = (s.nThetaEven - l) % s.nThetaEven;
         const int k_reversed = (s.nZeta - k) % s.nZeta;
@@ -2074,17 +2394,17 @@ vmecpp::SymmetryDecomposedCovariantB vmecpp::DecomposeCovariantBBySymmetry(
         const int target_index = jH * vmec_internal_results.nZnT_reduced + kl;
 
         decomposed_bcov.bsubu_s(target_index) =
-            vmec_internal_results.bsubu(source_index) +
-            vmec_internal_results.bsubu(source_index_reversed);
+            0.5 * (vmec_internal_results.bsubu(source_index) +
+                   vmec_internal_results.bsubu(source_index_reversed));
         decomposed_bcov.bsubu_a(target_index) =
-            vmec_internal_results.bsubu(source_index) -
-            vmec_internal_results.bsubu(source_index_reversed);
+            0.5 * (vmec_internal_results.bsubu(source_index) -
+                   vmec_internal_results.bsubu(source_index_reversed));
         decomposed_bcov.bsubv_s(target_index) =
-            vmec_internal_results.bsubv(source_index) +
-            vmec_internal_results.bsubv(source_index_reversed);
+            0.5 * (vmec_internal_results.bsubv(source_index) +
+                   vmec_internal_results.bsubv(source_index_reversed));
         decomposed_bcov.bsubv_a(target_index) =
-            vmec_internal_results.bsubv(source_index) -
-            vmec_internal_results.bsubv(source_index_reversed);
+            0.5 * (vmec_internal_results.bsubv(source_index) -
+                   vmec_internal_results.bsubv(source_index_reversed));
       }  // kl
     }  // jH
   } else {
@@ -2147,6 +2467,17 @@ vmecpp::CovariantBDerivatives vmecpp::LowPassFilterCovariantB(
   if (s.lasym) {
     bsubu_filtered_a.resize(m_vmec_internal_results.num_half * s.nZnT);
     bsubv_filtered_a.resize(m_vmec_internal_results.num_half * s.nZnT);
+  }
+
+  // d(B_v)/d(theta) and d(B_u)/d(zeta), accumulated per parity in the reduced
+  // (nThetaReduced) poloidal layout and extended to the full range below.
+  std::vector<double> bsubvu_s(m_vmec_internal_results.num_half * s.nZnT, 0.0);
+  std::vector<double> bsubuv_s(m_vmec_internal_results.num_half * s.nZnT, 0.0);
+  std::vector<double> bsubvu_a;
+  std::vector<double> bsubuv_a;
+  if (s.lasym) {
+    bsubvu_a.resize(m_vmec_internal_results.num_half * s.nZnT);
+    bsubuv_a.resize(m_vmec_internal_results.num_half * s.nZnT);
   }
 
   // FOURIER LOW-PASS FILTER bsubs
@@ -2326,13 +2657,11 @@ vmecpp::CovariantBDerivatives vmecpp::LowPassFilterCovariantB(
 
             const double tsinm1 = t.sinmum[idx_ml] * t.cosnv[idx_kn];
             const double tsinm2 = t.cosmum[idx_ml] * t.sinnv[idx_kn];
-            covariant_b_derivatives.bsubvu(target_index) +=
-                tsinm1 * bsubvmn1 + tsinm2 * bsubvmn2;
+            bsubvu_s[target_index] += tsinm1 * bsubvmn1 + tsinm2 * bsubvmn2;
 
             const double tsinn1 = t.cosmu[idx_ml] * t.sinnvn[idx_kn];
             const double tsinn2 = t.sinmu[idx_ml] * t.cosnvn[idx_kn];
-            covariant_b_derivatives.bsubuv(target_index) +=
-                tsinn1 * bsubumn1 + tsinn2 * bsubumn2;
+            bsubuv_s[target_index] += tsinn1 * bsubumn1 + tsinn2 * bsubumn2;
 
             if (s.lasym) {
               const double tsin1 = t.sinmu[idx_ml] * t.cosnv[idx_kn];
@@ -2344,13 +2673,11 @@ vmecpp::CovariantBDerivatives vmecpp::LowPassFilterCovariantB(
 
               const double tcosm1 = t.cosmum[idx_ml] * t.cosnv[idx_kn];
               const double tcosm2 = t.sinmum[idx_ml] * t.sinnv[idx_kn];
-              covariant_b_derivatives.bsubvu(target_index) +=
-                  tcosm1 * bsubvmn3 + tcosm2 * bsubvmn4;
+              bsubvu_a[target_index] += tcosm1 * bsubvmn3 + tcosm2 * bsubvmn4;
 
               const double tcosn1 = t.sinmu[idx_ml] * t.sinnvn[idx_kn];
               const double tcosn2 = t.cosmu[idx_ml] * t.cosnvn[idx_kn];
-              covariant_b_derivatives.bsubuv(target_index) +=
-                  tcosn1 * bsubumn3 + tcosn2 * bsubumn4;
+              bsubuv_a[target_index] += tcosn1 * bsubumn3 + tcosn2 * bsubumn4;
             }  // lasym
           }  // l
         }  // k
@@ -2361,13 +2688,17 @@ vmecpp::CovariantBDerivatives vmecpp::LowPassFilterCovariantB(
   if (s.lasym) {
     // EXTEND FILTERED bsubu, bsubv TO NTHETA3 MESH
     // fext_fft
+    // bsubu_filtered_{s,a} are stored in the reduced (nThetaReduced) poloidal
+    // layout, while the target bsubu/bsubv use the full (nThetaEff) layout, so
+    // the source and target within-surface strides differ for nZeta > 1.
+    const int nZnT_reduced = m_vmec_internal_results.nZnT_reduced;
     for (int jH = 0; jH < m_vmec_internal_results.num_half; ++jH) {
       for (int k = 0; k < s.nZeta; ++k) {
+        const int k_reversed = (s.nZeta - k) % s.nZeta;
         for (int l = 0; l < s.nThetaReduced; ++l) {
-          const int kl = k * s.nThetaReduced + l;
           const int source_index =
-              jH * m_vmec_internal_results.nZnT_reduced + kl;
-          const int target_index = jH * s.nZnT + kl;
+              jH * nZnT_reduced + (k * s.nThetaReduced + l);
+          const int target_index = jH * s.nZnT + (k * s.nThetaEff + l);
 
           m_vmec_internal_results.bsubu(target_index) =
               bsubu_filtered_s[source_index] + bsubu_filtered_a[source_index];
@@ -2375,15 +2706,10 @@ vmecpp::CovariantBDerivatives vmecpp::LowPassFilterCovariantB(
               bsubv_filtered_s[source_index] + bsubv_filtered_a[source_index];
         }  // l
         for (int l = s.nThetaReduced; l < s.nThetaEven; ++l) {
-          const int kl = k * s.nThetaEven + l;
-
           const int l_reversed = (s.nThetaEven - l) % s.nThetaEven;
-          const int k_reversed = (s.nZeta - k) % s.nZeta;
-          const int kl_reversed = k_reversed * s.nThetaEven + l_reversed;
-
-          const int source_index_reversed = jH * s.nZnT + kl_reversed;
-
-          const int target_index = jH * s.nZnT + kl;
+          const int source_index_reversed =
+              jH * nZnT_reduced + (k_reversed * s.nThetaReduced + l_reversed);
+          const int target_index = jH * s.nZnT + (k * s.nThetaEff + l);
 
           m_vmec_internal_results.bsubu(target_index) =
               bsubu_filtered_s[source_index_reversed] -
@@ -2405,21 +2731,65 @@ vmecpp::CovariantBDerivatives vmecpp::LowPassFilterCovariantB(
     }  // jH
   }
 
+  // EXTEND bsubvu, bsubuv TO NTHETA3 MESH
+  // The stellarator-symmetric parts of d(B_v)/d(theta) and d(B_u)/d(zeta) are
+  // odd under (theta, zeta) -> (-theta, -zeta), the non-symmetric parts are
+  // even, so the reflected half carries -s + a.
+  if (s.lasym) {
+    const int nZnT_reduced = m_vmec_internal_results.nZnT_reduced;
+    for (int jH = 0; jH < m_vmec_internal_results.num_half; ++jH) {
+      for (int k = 0; k < s.nZeta; ++k) {
+        const int k_reversed = (s.nZeta - k) % s.nZeta;
+        for (int l = 0; l < s.nThetaReduced; ++l) {
+          const int source_index =
+              jH * nZnT_reduced + (k * s.nThetaReduced + l);
+          const int target_index = jH * s.nZnT + (k * s.nThetaEff + l);
+
+          covariant_b_derivatives.bsubvu(target_index) =
+              bsubvu_s[source_index] + bsubvu_a[source_index];
+          covariant_b_derivatives.bsubuv(target_index) =
+              bsubuv_s[source_index] + bsubuv_a[source_index];
+        }  // l
+        for (int l = s.nThetaReduced; l < s.nThetaEven; ++l) {
+          const int l_reversed = (s.nThetaEven - l) % s.nThetaEven;
+          const int source_index_reversed =
+              jH * nZnT_reduced + (k_reversed * s.nThetaReduced + l_reversed);
+          const int target_index = jH * s.nZnT + (k * s.nThetaEff + l);
+
+          covariant_b_derivatives.bsubvu(target_index) =
+              -bsubvu_s[source_index_reversed] +
+              bsubvu_a[source_index_reversed];
+          covariant_b_derivatives.bsubuv(target_index) =
+              -bsubuv_s[source_index_reversed] +
+              bsubuv_a[source_index_reversed];
+        }  // l
+      }  // k
+    }  // jH
+  } else {
+    for (int jH = 0; jH < m_vmec_internal_results.num_half; ++jH) {
+      for (int kl = 0; kl < s.nZnT; ++kl) {
+        const int idx_kl = jH * s.nZnT + kl;
+        covariant_b_derivatives.bsubvu(idx_kl) = bsubvu_s[idx_kl];
+        covariant_b_derivatives.bsubuv(idx_kl) = bsubuv_s[idx_kl];
+      }  // kl
+    }  // jH
+  }
+
   // EXTEND bsubsu, bsubsv TO NTHETA3 MESH
   if (s.lasym) {
     // fsym_invfft
+    // bsubsu_{s,a} are stored in the reduced (nThetaReduced) poloidal layout,
+    // while bsubsu/bsubsv use the full (nThetaEff) layout, so source and target
+    // within-surface strides differ for nZeta > 1.
+    const int nZnT_reduced = m_vmec_internal_results.nZnT_reduced;
     for (int jF = 0; jF < m_vmec_internal_results.num_full; ++jF) {
       for (int k = 0; k < s.nZeta; ++k) {
+        const int k_reversed = (s.nZeta - k) % s.nZeta;
         for (int l = s.nThetaReduced; l < s.nThetaEven; ++l) {
-          const int kl = k * s.nThetaEven + l;
-
           const int l_reversed = (s.nThetaEven - l) % s.nThetaEven;
-          const int k_reversed = (s.nZeta - k) % s.nZeta;
-          const int kl_reversed = k_reversed * s.nThetaEven + l_reversed;
-
-          const int source_index_reversed = jF * s.nZnT + kl_reversed;
-
-          const int target_index = jF * s.nZnT + kl;
+          const int source_index_reversed =
+              jF * nZnT_reduced + (k_reversed * s.nThetaReduced + l_reversed);
+          const int target_index = jF * s.nZnT + (k * s.nThetaEff + l);
 
           covariant_b_derivatives.bsubsu(target_index) =
               bsubsu_s[source_index_reversed] - bsubsu_a[source_index_reversed];
@@ -2427,10 +2797,9 @@ vmecpp::CovariantBDerivatives vmecpp::LowPassFilterCovariantB(
               bsubsv_s[source_index_reversed] - bsubsv_a[source_index_reversed];
         }  // l
         for (int l = 0; l < s.nThetaReduced; ++l) {
-          const int kl = k * s.nThetaReduced + l;
           const int source_index =
-              jF * m_vmec_internal_results.nZnT_reduced + kl;
-          const int target_index = jF * s.nZnT + kl;
+              jF * nZnT_reduced + (k * s.nThetaReduced + l);
+          const int target_index = jF * s.nZnT + (k * s.nThetaEff + l);
 
           covariant_b_derivatives.bsubsu(target_index) =
               bsubsu_s[source_index] + bsubsu_a[source_index];
@@ -2455,30 +2824,185 @@ vmecpp::CovariantBDerivatives vmecpp::LowPassFilterCovariantB(
 
 void vmecpp::ExtrapolateBSubS(const Sizes& s, const FlowControl& fc,
                               BSubSFull& m_bsubs_full) {
-  for (int kl = 0; kl < s.nZnT; ++kl) {
-    // extrapolate towards axis from first two interior full-grid points
-    const int index_0 = 0 * s.nZnT + kl;
-    const int index_1 = 1 * s.nZnT + kl;
-    const int index_2 = 2 * s.nZnT + kl;
-    m_bsubs_full.bsubs_full(index_0) = 2.0 * m_bsubs_full.bsubs_full(index_1) -
-                                       m_bsubs_full.bsubs_full(index_2);
-
-    // extrapolate towards boundary from last two interior full-grid points
-    const int index_ns_1 = (fc.ns - 1) * s.nZnT + kl;
-    const int index_ns_2 = (fc.ns - 2) * s.nZnT + kl;
-    const int index_ns_3 = (fc.ns - 3) * s.nZnT + kl;
-    m_bsubs_full.bsubs_full(index_ns_1) =
-        2.0 * m_bsubs_full.bsubs_full(index_ns_2) -
-        m_bsubs_full.bsubs_full(index_ns_3);
-  }  // kl
+  ExtrapolateFullGridEnds(fc.ns, s.nZnT, m_bsubs_full.bsubs_full);
 }  // ExtrapolateBSubS
+
+vmecpp::RowMatrixXd vmecpp::ComputeCovariantBRadialDerivative(
+    const Sizes& s, const FlowControl& fc,
+    const VmecInternalResults& vmec_internal_results,
+    const RowMatrixXd& field) {
+  RowMatrixXd derivative = RowMatrixXd::Zero(fc.ns, s.nZnT);
+  for (int jF = 1; jF < fc.ns - 1; ++jF) {
+    for (int k = 0; k < s.nZeta; ++k) {
+      for (int l = 0; l < s.nThetaEff; ++l) {
+        int shifted_l = (l + s.nThetaEven / 2) % s.nThetaEven;
+        int shifted_k = k;
+        if (!s.lasym && shifted_l >= s.nThetaReduced) {
+          shifted_l = s.nThetaEven - shifted_l;
+          shifted_k = (s.nZeta - k) % s.nZeta;
+        }
+        const int kl = k * s.nThetaEff + l;
+        const int shifted_kl = shifted_k * s.nThetaEff + shifted_l;
+        const double inner = field(jF - 1, kl);
+        const double outer = field(jF, kl);
+        const double odd_inner = 0.5 * (inner - field(jF - 1, shifted_kl));
+        const double odd_outer = 0.5 * (outer - field(jF, shifted_kl));
+        derivative(jF, kl) =
+            HalfGridRadialDerivative(inner - odd_inner, outer - odd_outer, 0.0,
+                                     0.0, 0.0, 1.0 / fc.deltaS, false) +
+            HalfGridRadialDerivative(
+                odd_inner, odd_outer, vmec_internal_results.sqrtSH[jF - 1],
+                vmec_internal_results.sqrtSH[jF],
+                vmec_internal_results.sqrtSF[jF], 1.0 / fc.deltaS, true);
+      }
+    }
+  }
+  return derivative;
+}
+
+void vmecpp::RecomputeBSubSFromRadialForceBalance(
+    const Sizes& s, const FlowControl& fc,
+    const FourierBasisFastPoloidal& /*t*/,
+    const VmecInternalResults& vmec_internal_results, BSubSFull& m_bsubs_full,
+    CovariantBDerivatives& m_covariant_b_derivatives) {
+  // Product-basis collocation, including both stellarator parities for lasym.
+  // At Nyquist, retain the sine whose derivative is resolved and omit the
+  // cosine with identically zero derivatives at the collocation points.
+  struct Mode {
+    int m;
+    int n;
+    bool sine_theta;
+    bool sine_zeta;
+  };
+  const int mmax = s.nThetaEven / 2;
+  const int nmax = s.nZeta / 2;
+  const bool toroidal_nyquist = s.nZeta > 1 && s.nZeta % 2 == 0;
+  std::vector<Mode> modes;
+  modes.push_back({0, 0, true, false});  // Pedestal, not a B_s coefficient.
+  for (int m = 0; m <= mmax; ++m) {
+    for (int n = 0; n <= nmax; ++n) {
+      const bool n_endpoint = n == 0 || (toroidal_nyquist && n == nmax);
+      if (m > 0 && (m < mmax || n_endpoint)) {
+        modes.push_back({m, n, true, false});
+      }
+      if (n > 0 && (!n_endpoint || m == 0)) {
+        modes.push_back({m, n, false, true});
+      }
+    }
+  }
+  if (s.lasym) {
+    for (int m = 0; m <= mmax; ++m) {
+      for (int n = 0; n <= nmax; ++n) {
+        const bool m_endpoint = m == 0 || m == mmax;
+        const bool n_endpoint = n == 0 || (toroidal_nyquist && n == nmax);
+        if (!(m_endpoint && n_endpoint)) {
+          modes.push_back({m, n, false, false});
+        }
+        if (!m_endpoint && !n_endpoint) {
+          modes.push_back({m, n, true, true});
+        }
+      }
+    }
+  }
+
+  std::vector<int> rows;
+  for (int l = 0; l < s.nThetaEff; ++l) {
+    for (int k = 0; k < s.nZeta; ++k) {
+      if (!s.lasym && (l == 0 || l == mmax) && k > nmax) {
+        continue;
+      }
+      rows.push_back(k * s.nThetaEff + l);
+    }
+  }
+  const int num_modes = static_cast<int>(modes.size());
+  CHECK_EQ(rows.size(), modes.size());
+  Eigen::MatrixXd value(s.nZnT, num_modes);
+  Eigen::MatrixXd dtheta(s.nZnT, num_modes);
+  Eigen::MatrixXd dzeta(s.nZnT, num_modes);
+  for (int column = 0; column < num_modes; ++column) {
+    const Mode& mode = modes[column];
+    for (int k = 0; k < s.nZeta; ++k) {
+      const double angle_zeta = 2.0 * M_PI * mode.n * k / s.nZeta;
+      const double cn = std::cos(angle_zeta);
+      const double sn =
+          (toroidal_nyquist && mode.n == nmax) ? 0.0 : std::sin(angle_zeta);
+      for (int l = 0; l < s.nThetaEff; ++l) {
+        const double angle_theta = 2.0 * M_PI * mode.m * l / s.nThetaEven;
+        const double cm = std::cos(angle_theta);
+        const double sm = mode.m == mmax ? 0.0 : std::sin(angle_theta);
+        const double poloidal = mode.sine_theta ? sm : cm;
+        const double toroidal = mode.sine_zeta ? sn : cn;
+        const int kl = k * s.nThetaEff + l;
+        value(kl, column) = poloidal * toroidal;
+        dtheta(kl, column) = mode.m * (mode.sine_theta ? cm : -sm) * toroidal;
+        dzeta(kl, column) =
+            mode.n * s.nfp * poloidal * (mode.sine_zeta ? cn : -sn);
+      }
+    }
+  }
+
+  const RowMatrixXd bsubus = ComputeCovariantBRadialDerivative(
+      s, fc, vmec_internal_results, vmec_internal_results.bsubu);
+  const RowMatrixXd bsubvs = ComputeCovariantBRadialDerivative(
+      s, fc, vmec_internal_results, vmec_internal_results.bsubv);
+  Eigen::MatrixXd matrix(num_modes, num_modes);
+  Eigen::VectorXd rhs(num_modes);
+  VectorXd sqrtg(s.nZnT), bsupu(s.nZnT), bsupv(s.nZnT), brho(s.nZnT);
+  for (int jF = 1; jF < fc.ns - 1; ++jF) {
+    for (int kl = 0; kl < s.nZnT; ++kl) {
+      const double gi = vmec_internal_results.gsqrt(jF - 1, kl);
+      const double go = vmec_internal_results.gsqrt(jF, kl);
+      sqrtg[kl] = 0.5 * (gi + go);
+      bsupu[kl] = 0.5 * (gi * vmec_internal_results.bsupu(jF - 1, kl) +
+                         go * vmec_internal_results.bsupu(jF, kl));
+      bsupv[kl] = 0.5 * (gi * vmec_internal_results.bsupv(jF - 1, kl) +
+                         go * vmec_internal_results.bsupv(jF, kl));
+      brho[kl] = bsupu[kl] * bsubus(jF, kl) + bsupv[kl] * bsubvs(jF, kl) +
+                 sqrtg[kl] *
+                     (vmec_internal_results.presH[jF] -
+                      vmec_internal_results.presH[jF - 1]) /
+                     fc.deltaS;
+    }
+    double average_force = 0.0;
+    for (int kl = 0; kl < s.nZnT; ++kl) {
+      average_force += brho[kl] * s.wInt[kl % s.nThetaEff];
+    }
+    const double vp = 0.5 * (vmec_internal_results.dVdsH[jF - 1] +
+                             vmec_internal_results.dVdsH[jF]);
+    if (vp == 0.0) {
+      LOG(WARNING) << "lbsubs: dVds = 0 at jF=" << jF;
+      continue;
+    }
+    brho -= vmec_internal_results.sign_of_jacobian * average_force / vp * sqrtg;
+    for (int row = 0; row < num_modes; ++row) {
+      const int kl = rows[row];
+      matrix.row(row) = bsupu[kl] * dtheta.row(kl) + bsupv[kl] * dzeta.row(kl);
+      matrix(row, 0) = bsupv[kl];
+      rhs[row] = brho[kl];
+    }
+    Eigen::PartialPivLU<Eigen::MatrixXd> lu(matrix);
+    VectorXd solution = lu.solve(rhs);
+    const double scale = std::max(rhs.cwiseAbs().maxCoeff(), 1.0);
+    if (!solution.allFinite() ||
+        (matrix * solution - rhs).cwiseAbs().maxCoeff() > 1e-8 * scale) {
+      LOG(WARNING) << "lbsubs: collocation solve failed at jF=" << jF
+                   << "; keeping metric B_s.";
+      continue;
+    }
+    solution[0] = 0.0;
+    m_bsubs_full.bsubs_full.row(jF) = (value * solution).transpose();
+    m_covariant_b_derivatives.bsubsu.row(jF) = (dtheta * solution).transpose();
+    m_covariant_b_derivatives.bsubsv.row(jF) = (dzeta * solution).transpose();
+  }
+}
 
 vmecpp::JxBOutFileContents vmecpp::ComputeJxBOutputFileContents(
     const Sizes& s, const FlowControl& fc,
     const VmecInternalResults& vmec_internal_results,
     const BSubSFull& bsubs_full,
     const CovariantBDerivatives& covariant_b_derivatives,
-    const bool return_outputs_even_if_not_converged, VmecStatus vmec_status) {
+    const bool return_outputs_even_if_not_converged, VmecStatus vmec_status,
+    bool regularize_radial_derivatives) {
   JxBOutFileContents jxbout;
 
   jxbout.itheta = RowMatrixXd::Zero(vmec_internal_results.num_full, s.nZnT);
@@ -2518,6 +3042,7 @@ vmecpp::JxBOutFileContents vmecpp::ComputeJxBOutputFileContents(
 
   std::vector<double> pprim(fc.ns, 0.0);
 
+  // sqrt(g) * ((B^2/2 + mu_0 p) - mu_0 p) = sqrt(g) * B^2/2 on full grid
   std::vector<double> sqgb2(s.nZnT, 0.0);
 
   std::vector<double> kperpu(s.nZnT, 0.0);
@@ -2530,12 +3055,24 @@ vmecpp::JxBOutFileContents vmecpp::ComputeJxBOutputFileContents(
   std::vector<double> bsupu1(s.nZnT, 0.0);
   std::vector<double> bsupv1(s.nZnT, 0.0);
 
+  // B_theta on full-grid
   std::vector<double> bsubu1(s.nZnT, 0.0);
+
+  // B_phi on full-grid
   std::vector<double> bsubv1(s.nZnT, 0.0);
 
   std::vector<double> jxb(s.nZnT, 0.0);
 
-  static constexpr double dnorm1 = 4.0 * M_PI * M_PI;
+  RowMatrixXd bsubus_regularized, bsubvs_regularized;
+  if (regularize_radial_derivatives) {
+    bsubus_regularized = ComputeCovariantBRadialDerivative(
+        s, fc, vmec_internal_results, vmec_internal_results.bsubu);
+    bsubvs_regularized = ComputeCovariantBRadialDerivative(
+        s, fc, vmec_internal_results, vmec_internal_results.bsubv);
+  }
+
+  // (2 pi)^2
+  static constexpr double kFourPiSquared = 4.0 * M_PI * M_PI;
 
   for (int jF = 1; jF < fc.ns - 1; ++jF) {
     const int jHi = jF - 1;
@@ -2543,21 +3080,26 @@ vmecpp::JxBOutFileContents vmecpp::ComputeJxBOutputFileContents(
 
     // "over-vp"
     // 1/V' on full grid
-    // and 4 pi^2 divided out
+    // and 4 pi^2 divided out (dVdsH did contain a factor of (2 pi)^2)
     const double ovp =
         2.0 /
         (vmec_internal_results.dVdsH[jHo] + vmec_internal_results.dVdsH[jHi]) /
-        dnorm1;
+        kFourPiSquared;
 
+    // signgs / V'
     const double tjnorm = ovp * vmec_internal_results.sign_of_jacobian;
 
-    // dp/ds here
+    // presH contains mu_0 * p
+    // --> pprime = dp/ds here
     double pprime =
         1.0 / MU_0 *
         (vmec_internal_results.presH[jHo] - vmec_internal_results.presH[jHi]) /
         fc.deltaS;
 
+    // dp/ds * 1/V' = dp/dV
     const double pprime_ovp = pprime * ovp;
+
+    // 1 / (|dp/dV| + 2.2e-16)
     const double pnorm = 1.0 / (std::abs(pprime_ovp) + DBL_EPSILON);
 
     double force_residual_max = -DBL_MAX;
@@ -2605,7 +3147,8 @@ vmecpp::JxBOutFileContents vmecpp::ComputeJxBOutputFileContents(
           vmec_internal_results.bsubv(jHi * s.nZnT + kl);
 
       kperpu[kl] = 0.5 * (bsubv_outside + bsubv_inside) * pprime / sqgb2[kl];
-      kperpv[kl] = 0.5 * (bsubu_outside + bsubu_inside) * pprime / sqgb2[kl];
+      // J_perp = (B x grad p)/|B|^2, so the v component carries a minus sign.
+      kperpv[kl] = -0.5 * (bsubu_outside + bsubu_inside) * pprime / sqgb2[kl];
 
       // --------
 
@@ -2629,8 +3172,12 @@ vmecpp::JxBOutFileContents vmecpp::ComputeJxBOutputFileContents(
       const double bsubsu = covariant_b_derivatives.bsubsu(jF * s.nZnT + kl);
       const double bsubsv = covariant_b_derivatives.bsubsv(jF * s.nZnT + kl);
 
-      const double bsubus = (bsubu_outside - bsubu_inside) / fc.deltaS;
-      const double bsubvs = (bsubv_outside - bsubv_inside) / fc.deltaS;
+      const double bsubus = regularize_radial_derivatives
+                                ? bsubus_regularized(jF, kl)
+                                : (bsubu_outside - bsubu_inside) / fc.deltaS;
+      const double bsubvs = regularize_radial_derivatives
+                                ? bsubvs_regularized(jF, kl)
+                                : (bsubv_outside - bsubv_inside) / fc.deltaS;
 
       jxbout.itheta(target_index) = (bsubsv - bsubvs) / MU_0;
       jxbout.izeta(target_index) = (-bsubsu + bsubus) / MU_0;
@@ -2703,17 +3250,17 @@ vmecpp::JxBOutFileContents vmecpp::ComputeJxBOutputFileContents(
     jxbout.avforce[jF] = average_force_residual;
     jxbout.pprim[jF] = average_pressure_gradient;
 
-    jxbout.jdotb[jF] = dnorm1 * tjnorm * average_jdotb;
-    jxbout.bdotb[jF] = dnorm1 * tjnorm * average_bdotb;
+    jxbout.jdotb[jF] = kFourPiSquared * tjnorm * average_jdotb;
+    jxbout.bdotb[jF] = kFourPiSquared * tjnorm * average_bdotb;
 
     const double phipH_outside = vmec_internal_results.phipH[jHo];
     const double phipH_inside = vmec_internal_results.phipH[jHi];
 
     jxbout.bdotgradv[jF] =
-        dnorm1 * tjnorm * (phipH_outside + phipH_inside) / 2.0;
+        kFourPiSquared * tjnorm * (phipH_outside + phipH_inside) / 2.0;
 
-    jxbout.jpar2[jF] = dnorm1 * tjnorm * average_jpar2;
-    jxbout.jperp2[jF] = dnorm1 * tjnorm * average_jperp2;
+    jxbout.jpar2[jF] = kFourPiSquared * tjnorm * average_jpar2;
+    jxbout.jperp2[jF] = kFourPiSquared * tjnorm * average_jperp2;
 
     // Some quantities are only computed if VMEC++ actually converged.
     if (vmec_status == VmecStatus::SUCCESSFUL_TERMINATION ||
@@ -2759,7 +3306,11 @@ vmecpp::JxBOutFileContents vmecpp::ComputeJxBOutputFileContents(
     // The loop in jxbforce.f90:594 goes over js=2,ns1,
     // which means that the last half-grid point is not touched.
     for (int jH = 0; jH < vmec_internal_results.num_half - 1; ++jH) {
-      const double ovp = 1.0 / vmec_internal_results.dVdsH[jH] / dnorm1;
+      // row jH holds the full-grid surface jF = jH + 1
+      const double ovp = 2.0 /
+                         (vmec_internal_results.dVdsH[jH + 1] +
+                          vmec_internal_results.dVdsH[jH]) /
+                         kFourPiSquared;
 
       for (int kl = 0; kl < s.nZnT; ++kl) {
         const int target_index = jH * s.nZnT + kl;
@@ -2776,41 +3327,15 @@ vmecpp::JxBOutFileContents vmecpp::ComputeJxBOutputFileContents(
   }
 
   // extrapolate stuff to axis and boundary
-  for (int kl = 0; kl < s.nZnT; ++kl) {
-    // used to extrapolate towards axis from first two interior full-grid points
-    const int index_0 = 0 * s.nZnT + kl;
-    const int index_1 = 1 * s.nZnT + kl;
-    const int index_2 = 2 * s.nZnT + kl;
-
-    // used to extrapolate towards boundary from last two interior full-grid
-    // points
-    const int index_ns_1 = (fc.ns - 1) * s.nZnT + kl;
-    const int index_ns_2 = (fc.ns - 2) * s.nZnT + kl;
-    const int index_ns_3 = (fc.ns - 3) * s.nZnT + kl;
-
-    jxbout.izeta(index_0) = 2.0 * jxbout.izeta(index_1) - jxbout.izeta(index_2);
-    jxbout.izeta(index_ns_1) =
-        2.0 * jxbout.izeta(index_ns_2) - jxbout.izeta(index_ns_3);
-  }  // kl
-
-  jxbout.jdotb[0] = 2.0 * jxbout.jdotb[1] - jxbout.jdotb[2];
-  jxbout.jdotb[fc.ns - 1] =
-      2.0 * jxbout.jdotb[fc.ns - 2] - jxbout.jdotb[fc.ns - 3];
-
-  jxbout.bdotb[0] = 2.0 * jxbout.bdotb[1] - jxbout.bdotb[2];
-  jxbout.bdotb[fc.ns - 1] =
-      2.0 * jxbout.bdotb[fc.ns - 2] - jxbout.bdotb[fc.ns - 3];
-
-  jxbout.bdotgradv[0] = 2.0 * jxbout.bdotgradv[1] - jxbout.bdotgradv[2];
-  jxbout.bdotgradv[fc.ns - 1] =
-      2.0 * jxbout.bdotgradv[fc.ns - 2] - jxbout.bdotgradv[fc.ns - 3];
+  ExtrapolateFullGridEnds(fc.ns, s.nZnT, jxbout.izeta);
+  ExtrapolateFullGridEnds(fc.ns, jxbout.jdotb);
+  ExtrapolateFullGridEnds(fc.ns, jxbout.bdotb);
+  ExtrapolateFullGridEnds(fc.ns, jxbout.bdotgradv);
 
   // Note that jpar2, jperp2 have been initialized to all-0 in the beginning,
   // so there is not need to set the axis and boundary entries to zero here.
 
-  jxbout.pprim[0] = 2.0 * jxbout.pprim[1] - jxbout.pprim[2];
-  jxbout.pprim[fc.ns - 1] =
-      2.0 * jxbout.pprim[fc.ns - 2] - jxbout.pprim[fc.ns - 3];
+  ExtrapolateFullGridEnds(fc.ns, jxbout.pprim);
 
   return jxbout;
 }  // ComputeJxBOutputFileContents
@@ -2859,8 +3384,8 @@ vmecpp::ComputeIntermediateMercierQuantities(
   mercier_intermediate.s = VectorXd::Zero(fc.ns);
   mercier_intermediate.shear = VectorXd::Zero(fc.ns);
   mercier_intermediate.vpp = VectorXd::Zero(fc.ns);
-  mercier_intermediate.d_pressure_d_s = VectorXd::Zero(fc.ns);
-  mercier_intermediate.d_toroidal_current_d_s = VectorXd::Zero(fc.ns);
+  mercier_intermediate.d_pressure_d_phi = VectorXd::Zero(fc.ns);
+  mercier_intermediate.d_toroidal_current_d_phi = VectorXd::Zero(fc.ns);
   mercier_intermediate.phip_realH = VectorXd::Zero(fc.ns - 1);
   mercier_intermediate.phip_realF = VectorXd::Zero(fc.ns);
   mercier_intermediate.vp_real = VectorXd::Zero(fc.ns - 1);
@@ -2884,12 +3409,13 @@ vmecpp::ComputeIntermediateMercierQuantities(
         2.0 * M_PI * vmec_internal_results.phipH[jH] *
         vmec_internal_results.sign_of_jacobian;
 
-    // dV/d(PHI) on half mesh
+    // dV/ds / dPhi/ds = dV/d(PHI) on half mesh
     mercier_intermediate.vp_real[jH] =
         vmec_internal_results.sign_of_jacobian * (4.0 * M_PI * M_PI) *
         vmec_internal_results.dVdsH[jH] / mercier_intermediate.phip_realH[jH];
 
     // COMPUTE INTEGRATED TOROIDAL CURRENT
+    // I_tor = 2 pi * < B_theta >
     for (int kl = 0; kl < s.nZnT; ++kl) {
       const int idx_kl = jH * s.nZnT + kl;
       const int l = kl % s.nThetaEff;
@@ -2905,10 +3431,13 @@ vmecpp::ComputeIntermediateMercierQuantities(
     const int jHi = jF - 1;
     const int jHo = jF;
 
+    // real dPhi/ds on full-grid
     mercier_intermediate.phip_realF[jF] =
         (mercier_intermediate.phip_realH[jHo] +
          mercier_intermediate.phip_realH[jHi]) /
         2.0;
+
+    // dPhi/ds * ds = dPhi
     const double denom = mercier_intermediate.phip_realF[jF] * fc.deltaS;
 
     // d(iota)/d(PHI)
@@ -2916,18 +3445,18 @@ vmecpp::ComputeIntermediateMercierQuantities(
         (vmec_internal_results.iotaH[jHo] - vmec_internal_results.iotaH[jHi]) /
         denom;
 
-    // d(VP)/d(PHI)
+    // d(VP)/d(PHI) = d^2(V)/d(Phi)^2
     mercier_intermediate.vpp[jF] = (mercier_intermediate.vp_real[jHo] -
                                     mercier_intermediate.vp_real[jHi]) /
                                    denom;
 
     // d(p)/d(PHI)
-    mercier_intermediate.d_pressure_d_s[jF] =
+    mercier_intermediate.d_pressure_d_phi[jF] =
         (vmec_internal_results.presH[jHo] - vmec_internal_results.presH[jHi]) /
         denom;
 
     // d(Itor)/d(PHI)
-    mercier_intermediate.d_toroidal_current_d_s[jF] =
+    mercier_intermediate.d_toroidal_current_d_phi[jF] =
         (mercier_intermediate.torcur[jHo] - mercier_intermediate.torcur[jHi]) /
         denom;
 
@@ -2953,6 +3482,7 @@ vmecpp::ComputeIntermediateMercierQuantities(
           jxbout.bdotk(index_full) * MU_0 /
           mercier_intermediate.gsqrt_full(index_full);
 
+      // make sqrt(g) into flux-based jacobian (s --> phi)
       mercier_intermediate.gsqrt_full(index_full) /=
           mercier_intermediate.phip_realF[jF];
     }  // kl
@@ -2986,14 +3516,26 @@ vmecpp::ComputeIntermediateMercierQuantities(
       // g_uu
       const double gtt = rtf * rtf + ztf * ztf;
 
+      // |grad s|^2 = [(R_theta R)^2 + (Z_theta R)^2 + (Z_theta R_phi - R_theta
+      // Z_phi)^2] / (sqrt(g))^2
+      // --> 1/|grad s|^2 = (sqrt(g))^2 / [(R_theta R)^2 + (Z_theta R)^2 +
+      // (Z_theta R_phi - R_theta Z_phi)^2]
+
+      // flux-based (sqrt(g))^2
       const double gpp_numerator = mercier_intermediate.gsqrt_full(index_full) *
                                    mercier_intermediate.gsqrt_full(index_full);
 
-      // TODO(jons): figure out what this really is
-      const double gpp_denominator_ingredient = rtf * zzf - rzf * ztf;
-      const double gpp_denominator =
-          gtt * r1f * r1f +
-          gpp_denominator_ingredient * gpp_denominator_ingredient;
+      // negative toroidal component of grad s:
+      // -(Z_theta R_phi - R_theta Z_phi)
+      const double grad_s_phi = rtf * zzf - rzf * ztf;
+
+      // The denominator is |e_theta x e_zeta|^2
+      // (R_theta R)^2 + (Z_theta R)^2 = (R_theta^2 + Z_theta^2) * R^2 == g_uu *
+      // R^2
+      const double gpp_denominator = gtt * r1f * r1f + grad_s_phi * grad_s_phi;
+
+      // 1/|grad Phi|^2 = (sqrt(g))^2 / [(R_theta R)^2 + (Z_theta R)^2 +
+      // (Z_theta R_phi - R_theta Z_phi)^2]
       mercier_intermediate.gpp(index_full) = gpp_numerator / gpp_denominator;
     }  // kl
   }  // jF
@@ -3024,27 +3566,28 @@ vmecpp::ComputeIntermediateMercierQuantities(
       const int index_half_o = jHo * s.nZnT + kl;
       const int index_half_i = jHi * s.nZnT + kl;
 
+      // |B|^2 on full-grid
       const double b2i = (mercier_intermediate.b2(index_half_o) +
                           mercier_intermediate.b2(index_half_i)) /
                          2.0;
 
-      // <1/B**2>
+      // <1/B^2>
       const double ob2 = mercier_intermediate.gsqrt_full(index_full) / b2i;
       mercier_intermediate.tpp[jF] += ob2 * s.wInt[l];
 
-      // <b*b/|grad-phi|**3>
+      // <B.B/|grad-phi|^2> = <B^2/|grad-phi|^2>
       const double ob2_reused = b2i *
                                 mercier_intermediate.gsqrt_full(index_full) *
                                 mercier_intermediate.gpp(index_full);
       mercier_intermediate.tbb[jF] += ob2_reused * s.wInt[l];
 
-      // <j*b/|grad-phi|**3>
+      // <j.B/|grad-phi|^2>
       const double jdotb = mercier_intermediate.bdotj(index_full) *
                            mercier_intermediate.gpp(index_full) *
                            mercier_intermediate.gsqrt_full(index_full);
       mercier_intermediate.tjb[jF] += jdotb * s.wInt[l];
 
-      // <(j*b)2/b**2*|grad-phi|**3>
+      // <(j.B)^2/(B^2 * |grad-phi|^2)>
       const double jdotb_reused =
           jdotb * mercier_intermediate.bdotj(index_full) / b2i;
       mercier_intermediate.tjj[jF] += jdotb_reused * s.wInt[l];
@@ -3068,12 +3611,12 @@ vmecpp::MercierFileContents vmecpp::ComputeMercierStability(
   mercier.toroidal_flux = VectorXd::Zero(fc.ns);
   mercier.iota = VectorXd::Zero(fc.ns);
   mercier.shear = VectorXd::Zero(fc.ns);
-  mercier.d_volume_d_s = VectorXd::Zero(fc.ns);
+  mercier.d_volume_d_phi = VectorXd::Zero(fc.ns);
   mercier.well = VectorXd::Zero(fc.ns);
   mercier.toroidal_current = VectorXd::Zero(fc.ns);
-  mercier.d_toroidal_current_d_s = VectorXd::Zero(fc.ns);
+  mercier.d_toroidal_current_d_volume = VectorXd::Zero(fc.ns);
   mercier.pressure = VectorXd::Zero(fc.ns);
-  mercier.d_pressure_d_s = VectorXd::Zero(fc.ns);
+  mercier.d_pressure_d_volume = VectorXd::Zero(fc.ns);
 
   // -------------------
 
@@ -3091,9 +3634,13 @@ vmecpp::MercierFileContents vmecpp::ComputeMercierStability(
     // S
     mercier.s[jF] = mercier_intermediate.s[jF];
 
+    // V' = dV/dPhi on full-grid
+    // mercier.f90 forms this as sqs = 0.5*(vp_real(i) + vp_real(i+1))*sign_jac
+    // and divides SHEAR, ITOR' and PRES' by it, so the Jacobian sign belongs
+    // here rather than only on WELL.
     const double vp_full = (mercier_intermediate.vp_real[jHo] +
                             mercier_intermediate.vp_real[jHi]) /
-                           2.0;
+                           2.0 * vmec_internal_results.sign_of_jacobian;
     if (vp_full == 0.0) {
       // skip this surface
       continue;
@@ -3111,13 +3658,13 @@ vmecpp::MercierFileContents vmecpp::ComputeMercierStability(
         (vmec_internal_results.iotaH[jHo] + vmec_internal_results.iotaH[jHi]) /
         2.0;
 
-    // SHEAR
+    // SHEAR = d(iota)/dPhi / dV/dPhi = d(iota)/dV
     mercier.shear[jF] = mercier_intermediate.shear[jF] / vp_full;
 
-    // VP
-    mercier.d_volume_d_s[jF] = vp_full;
+    // VP = dV/dPhi
+    mercier.d_volume_d_phi[jF] = vp_full;
 
-    // WELL
+    // WELL = -signgs * d^2(V)/d(Phi)^2
     mercier.well[jF] =
         -mercier_intermediate.vpp[jF] * vmec_internal_results.sign_of_jacobian;
 
@@ -3126,18 +3673,18 @@ vmecpp::MercierFileContents vmecpp::ComputeMercierStability(
         (mercier_intermediate.torcur[jHo] + mercier_intermediate.torcur[jHi]) /
         2.0;
 
-    // ITOR'
-    mercier.d_toroidal_current_d_s[jF] =
-        mercier_intermediate.d_toroidal_current_d_s[jF] / vp_full;
+    // ITOR' = d(I_tor)/ds / dV/dPhi = d(I_tor)/dV
+    mercier.d_toroidal_current_d_volume[jF] =
+        mercier_intermediate.d_toroidal_current_d_phi[jF] / vp_full;
 
     // PRES
     mercier.pressure[jF] =
         (vmec_internal_results.presH[jHo] + vmec_internal_results.presH[jHi]) /
         2.0;
 
-    // PRES'
-    mercier.d_pressure_d_s[jF] =
-        mercier_intermediate.d_pressure_d_s[jF] / vp_full;
+    // PRES' = dp/dPhi / dV/dPhi = dp/dV
+    mercier.d_pressure_d_volume[jF] =
+        mercier_intermediate.d_pressure_d_phi[jF] / vp_full;
   }  // jF
 
   // second table in Mercier output file
@@ -3148,18 +3695,23 @@ vmecpp::MercierFileContents vmecpp::ComputeMercierStability(
     const double tbb = mercier_intermediate.tbb[jF];
     const double tjj = mercier_intermediate.tjj[jF];
 
+    // (iota')^2 / 4
     mercier.Dshear[jF] =
         mercier_intermediate.shear[jF] * mercier_intermediate.shear[jF] / 4.0;
 
+    // -iota' * [<j.B/|grad-phi|^2> - I' * <B^2/|grad-phi|^2>]
     mercier.Dcurr[jF] =
         -mercier_intermediate.shear[jF] *
-        (tjb - mercier_intermediate.d_toroidal_current_d_s[jF] * tbb);
+        (tjb - mercier_intermediate.d_toroidal_current_d_phi[jF] * tbb);
 
-    mercier.Dwell[jF] = mercier_intermediate.d_pressure_d_s[jF] *
+    // p' * [V'' - p' * <1/B^2>] * <B^2/|grad-phi|^2>
+    mercier.Dwell[jF] = mercier_intermediate.d_pressure_d_phi[jF] *
                         (mercier_intermediate.vpp[jF] -
-                         mercier_intermediate.d_pressure_d_s[jF] * tpp) *
+                         mercier_intermediate.d_pressure_d_phi[jF] * tpp) *
                         tbb;
 
+    // ( <j.B/|grad-phi|^2> )^2 - <B^2/|grad-phi|^2> * <(j.B)^2/(B^2 *
+    // |grad-phi|^2)>
     mercier.Dgeod[jF] = tjb * tjb - tbb * tjj;
 
     mercier.DMerc[jF] = mercier.Dshear[jF] + mercier.Dcurr[jF] +
@@ -3380,40 +3932,11 @@ vmecpp::ComputeIntermediateThreed1FirstTableQuantities(
       0.5 * threed1_first_table_intermediate.bvcoH[fc.ns - 3];
 
   // extrapolate full-grid quantites to axis and LCFS
-  threed1_first_table_intermediate.equif[0] =
-      2.0 * threed1_first_table_intermediate.equif[1] -
-      threed1_first_table_intermediate.equif[2];
-  threed1_first_table_intermediate.equif[fc.ns - 1] =
-      2.0 * threed1_first_table_intermediate.equif[fc.ns - 2] -
-      threed1_first_table_intermediate.equif[fc.ns - 3];
-
-  threed1_first_table_intermediate.jcurv[0] =
-      2.0 * threed1_first_table_intermediate.jcurv[1] -
-      threed1_first_table_intermediate.jcurv[2];
-  threed1_first_table_intermediate.jcurv[fc.ns - 1] =
-      2.0 * threed1_first_table_intermediate.jcurv[fc.ns - 2] -
-      threed1_first_table_intermediate.jcurv[fc.ns - 3];
-
-  threed1_first_table_intermediate.jcuru[0] =
-      2.0 * threed1_first_table_intermediate.jcuru[1] -
-      threed1_first_table_intermediate.jcuru[2];
-  threed1_first_table_intermediate.jcuru[fc.ns - 1] =
-      2.0 * threed1_first_table_intermediate.jcuru[fc.ns - 2] -
-      threed1_first_table_intermediate.jcuru[fc.ns - 3];
-
-  threed1_first_table_intermediate.presgrad[0] =
-      2.0 * threed1_first_table_intermediate.presgrad[1] -
-      threed1_first_table_intermediate.presgrad[2];
-  threed1_first_table_intermediate.presgrad[fc.ns - 1] =
-      2.0 * threed1_first_table_intermediate.presgrad[fc.ns - 2] -
-      threed1_first_table_intermediate.presgrad[fc.ns - 3];
-
-  threed1_first_table_intermediate.vpphi[0] =
-      2.0 * threed1_first_table_intermediate.vpphi[1] -
-      threed1_first_table_intermediate.vpphi[2];
-  threed1_first_table_intermediate.vpphi[fc.ns - 1] =
-      2.0 * threed1_first_table_intermediate.vpphi[fc.ns - 2] -
-      threed1_first_table_intermediate.vpphi[fc.ns - 3];
+  ExtrapolateFullGridEnds(fc.ns, threed1_first_table_intermediate.equif);
+  ExtrapolateFullGridEnds(fc.ns, threed1_first_table_intermediate.jcurv);
+  ExtrapolateFullGridEnds(fc.ns, threed1_first_table_intermediate.jcuru);
+  ExtrapolateFullGridEnds(fc.ns, threed1_first_table_intermediate.presgrad);
+  ExtrapolateFullGridEnds(fc.ns, threed1_first_table_intermediate.vpphi);
 
   return threed1_first_table_intermediate;
 }  // ComputeIntermediateThreed1FirstTableQuantities
@@ -3547,7 +4070,9 @@ vmecpp::ComputeIntermediateThreed1GeometricMagneticQuantities(
     const double zv = vmec_internal_results.zv_e(lcfs_kl) +
                       vmec_internal_results.zv_o(lcfs_kl);
 
-    // TODO(jons): figure out what this really is
+    // toroidal component of e_theta x e_zeta; together with the R^2 g_uu
+    // term below, the square root is |e_theta x e_zeta|, the area element of
+    // the boundary surface.
     const double rv_zu_minus_zv_ru = rv * zu0 - zv * ru0;
 
     intermediate.surf_area[kl] =
@@ -3560,10 +4085,9 @@ vmecpp::ComputeIntermediateThreed1GeometricMagneticQuantities(
   //
   // b poloidals (cylindrical estimates)
 
-  // TODO(jons): rcenin (not used anywhere?)
-  // TODO(jons): aminr2in (not used anywhere?)
-  // TODO(jons): bminz2in (not used anywhere?)
-  // TODO(jons): bminz2 (not used anywhere?)
+  // Fortran eqfor.f90 also forms rcenin, aminr2in, bminz2in and bminz2 here.
+  // Their only consumers are the add_real calls in its debug dump, and
+  // bminz2in and bminz2 are the same expression, so nothing depends on them.
 
   // cylindrical estimates for beta poloidal
   double sump_sum = 0.0;
@@ -3591,7 +4115,11 @@ vmecpp::ComputeIntermediateThreed1GeometricMagneticQuantities(
     for (int kl = 0; kl < s.nZnT; ++kl) {
       const int index_half = jH * s.nZnT + kl;
 
-      // TODO(jons): assumes B_tor ~ 1/R ???
+      // In the vacuum region R B_phi is constant, so the vacuum toroidal
+      // field is rBtor / R. That is exact for an axisymmetric external field
+      // and an approximation for a stellarator coil set; it enters the
+      // Shafranov integrals below, which are a diagnostic. Fortran eqfor.f90
+      // does the same.
       intermediate.btor_vac[kl] =
           handover_storage.rBtor / vmec_internal_results.r12(index_half);
 
@@ -3625,10 +4153,8 @@ vmecpp::ComputeIntermediateThreed1GeometricMagneticQuantities(
   intermediate.delphid_exact *= intermediate.anorm;
   intermediate.rshaf = intermediate.rshaf1 / intermediate.rshaf2;
 
-  // TODO(jons): could also use threed1_first_table_intermediate.bvcof[0]
-  // directly...
-  intermediate.fpsi0 = 1.5 * threed1_first_table_intermediate.bvcoH[0] -
-                       0.5 * threed1_first_table_intermediate.bvcoH[1];
+  // bvcof[0] is this same extrapolation of bvcoH to the axis
+  intermediate.fpsi0 = threed1_first_table_intermediate.bvcof[0];
 
   intermediate.redge = VectorXd::Zero(s.nZnT);
   for (int kl = 0; kl < s.nZnT; ++kl) {
@@ -3636,7 +4162,7 @@ vmecpp::ComputeIntermediateThreed1GeometricMagneticQuantities(
     intermediate.redge[kl] =
         vmec_internal_results.r_e(lcfs_kl) + vmec_internal_results.r_o(lcfs_kl);
   }  // kl
-  if (fc.lfreeb && vacuum_pressure_state == VacuumPressureState::kActive) {
+  if (fc.lfreeb && vacuum_pressure_state >= VacuumPressureState::kActive) {
     for (int k = 0; k < s.nZeta; ++k) {
       for (int l = 0; l < s.nThetaEff; ++l) {
         // FIXME(eguiraud) slow loop for nestor
@@ -3690,6 +4216,10 @@ vmecpp::ComputeIntermediateThreed1GeometricMagneticQuantities(
   intermediate.sump2 = intermediate.vnorm * p2_sum;
 
   intermediate.jPS2.resize(fc.ns);
+  // The axis (jF=0) and edge (jF=ns-1) entries are never assigned in the loop
+  // below, but the whole array is serialized; zero them so the output is
+  // deterministic instead of uninitialized memory.
+  intermediate.jPS2.setZero();
   intermediate.jpar_perp_sum = 0.0;
   intermediate.jparPS_perp_sum = 0.0;
   intermediate.s2 = 0.0;
@@ -3712,7 +4242,9 @@ vmecpp::ComputeIntermediateThreed1GeometricMagneticQuantities(
     intermediate.s2 += jxbout.jperp2[jF] * two_dVds_full;
   }  // jH
 
-  // TODO(jons): figure out what fac is and assign a better name
+  // Poloidal flux increment per radial step: chi' = iota * phi', so
+  // r3v = fac * phipH * iotaH accumulates into psi below. The 2 pi is the
+  // toroidal angle period and the Jacobian sign fixes the orientation.
   intermediate.fac =
       2.0 * M_PI * fc.deltaS * vmec_internal_results.sign_of_jacobian;
   intermediate.r3v = VectorXd::Zero(fc.ns - 1);
@@ -3831,33 +4363,35 @@ vmecpp::ComputeThreed1GeometricMagneticQuantities(
         vmec_internal_results.z_e(lcfs_kl) + vmec_internal_results.z_o(lcfs_kl);
     result.rmax_surf = std::max(result.rmax_surf, r);
     result.rmin_surf = std::min(result.rmin_surf, r);
-    result.zmax_surf = std::max(result.zmax_surf, z);
+    result.zmax_surf = std::max(result.zmax_surf, std::abs(z));
   }  // kl
 
-  result.bmin = RowMatrixXd::Ones(fc.ns - 1, s.nThetaReduced) * DBL_MAX;
-  result.bmax = RowMatrixXd::Zero(fc.ns - 1, s.nThetaReduced);
+  // One column per stored poloidal point: the reduced range for a
+  // stellarator-symmetric run, the full range for lasym.
+  result.bmin = RowMatrixXd::Ones(fc.ns - 1, s.nThetaEff) * DBL_MAX;
+  result.bmax = RowMatrixXd::Zero(fc.ns - 1, s.nThetaEff);
 
   for (int jH = 0; jH < fc.ns - 1; ++jH) {
     for (int k = 0; k < s.nZeta; ++k) {
-      for (int l = 0; l < s.nThetaReduced; ++l) {
-        const int kl = k * s.nThetaReduced + l;
+      for (int l = 0; l < s.nThetaEff; ++l) {
+        const int kl = k * s.nThetaEff + l;
         const int index_half = jH * s.nZnT + kl;
 
         const double mod_b =
             std::sqrt(2.0 * (vmec_internal_results.total_pressure(index_half) -
                              vmec_internal_results.presH[jH]));
-        result.bmax(jH * s.nThetaReduced + l) =
+        result.bmax(jH * s.nThetaEff + l) =
             std::max(result.bmax(jH * s.nThetaEff + l), mod_b);
-        result.bmin(jH * s.nThetaReduced + l) =
+        result.bmin(jH * s.nThetaEff + l) =
             std::min(result.bmin(jH * s.nThetaEff + l), mod_b);
-      }  // k
-    }  // l
+      }  // l
+    }  // k
   }  // jH
 
   // Compute Waist thickness and height in \f$\varphi = 0, \pi\f$ symmetry
-  // planes.
+  // planes; the second plane exists only on a toroidal grid.
   int symmetry_planes_count = 1;
-  if (s.ntor > 0) {
+  if (s.nZeta > 1) {
     symmetry_planes_count = 2;
   }
   result.waist = VectorXd::Zero(symmetry_planes_count);
@@ -3873,20 +4407,25 @@ vmecpp::ComputeThreed1GeometricMagneticQuantities(
     const double r_outboard = vmec_internal_results.r_e(index_outboard) +
                               vmec_internal_results.r_o(index_outboard);
 
+    // theta = pi sits at l = nThetaReduced - 1 in both poloidal layouts; the
+    // within-surface stride is nThetaEff, as for the outboard point above.
     const int index_inboard =
-        ((fc.ns - 1) * s.nZeta + k) * s.nThetaReduced + (s.nThetaReduced - 1);
+        ((fc.ns - 1) * s.nZeta + k) * s.nThetaEff + (s.nThetaReduced - 1);
     const double r_inboard = vmec_internal_results.r_e(index_inboard) +
                              vmec_internal_results.r_o(index_inboard);
 
     result.waist[symmetry_plane_index] = r_outboard - r_inboard;
 
+    // The extremum is taken over |Z|: a lasym run stores the whole poloidal
+    // contour, whose lower half can reach further from the midplane than its
+    // upper half.
     result.height[symmetry_plane_index] = 0.0;
     for (int l = 0; l < s.nThetaEff; ++l) {
       const int index_zeta = ((fc.ns - 1) * s.nZeta + k) * s.nThetaEff + l;
       const double z = vmec_internal_results.z_e(index_zeta) +
                        vmec_internal_results.z_o(index_zeta);
       result.height[symmetry_plane_index] =
-          std::max(result.height[symmetry_plane_index], z);
+          std::max(result.height[symmetry_plane_index], std::abs(z));
     }  // l
     result.height[symmetry_plane_index] *= 2.0;
 
@@ -3898,7 +4437,9 @@ vmecpp::ComputeThreed1GeometricMagneticQuantities(
   result.betator = intermediate.sump20 / intermediate.sumbtor;
   result.VolAvgB = std::sqrt(std::abs(intermediate.sumbtot / result.volume_p));
 
-  // TODO(jons): which ion is assumed here ?
+  // A 1 keV proton at its thermal speed: sqrt(m_p k T) / e = 3.23e-3 T m,
+  // which is the constant to two digits. Fortran eqfor.f90 carries the same
+  // number without naming the species.
   result.IonLarmor = 3.2e-3 / result.VolAvgB;
 
   if (intermediate.s2 != 0.0) {
@@ -3926,8 +4467,10 @@ vmecpp::ComputeThreed1GeometricMagneticQuantities(
   for (int jF = 1; jF < fc.ns; ++jF) {
     double jperp2 = DBL_EPSILON;
     if (jxbout.jperp2[jF] != 0.0) {
-      // TODO(jons): Actually, in-place overwrite within Fortran VMEC.
-      // -> need to do in-place overwrite for follow-up quanties?
+      // Fortran VMEC substitutes the epsilon into jperp2 in place. Nothing
+      // computed after this point reads jxbout.jperp2 again, so the local
+      // copy is equivalent for every consumer except the value written to the
+      // jxbout output, which stays 0 here where Fortran would write epsilon.
       jperp2 = jxbout.jperp2[jF];
     }
 
@@ -3959,21 +4502,24 @@ vmecpp::ComputeThreed1GeometricMagneticQuantities(
     for (int jF = 1; jF < fc.ns; ++jF) {
       double minimum_z = DBL_MAX;
       double maximum_z = -DBL_MAX;
-      // TODO(jons): rename to ..._r
-      double minimum_x = DBL_MAX;
-      // TODO(jons): rename to ..._r
-      double maximum_x = -DBL_MAX;
+      double minimum_r = DBL_MAX;
+      double maximum_r = -DBL_MAX;
 
       double rzmax = 0.0;
 
-      // TODO(jons): these seem to not be used anywhere in Fortran VMEC?
+      // Fortran eqfor.f90 assigns rzmin, zxmax and zxmin alongside rzmax in
+      // the loop below and then reads none of them, so they are left out here.
       // double rzmin = 0.0;
       // double zxmax = 0.0;
       // double zxmin = 0.0;
 
-      // Theta = 0 to pi in upper half of X-Z plane
-      // TODO(jons): why second loop over toroidal offset ?
-      for (int icount = 0; icount < 2; ++icount) {
+      // Under stellarator symmetry only theta in [0, pi] is stored, and the
+      // second pass takes the reflected plane 2 pi - zeta with Z -> -Z to
+      // supply the other half of the cross-section. A lasym run stores the
+      // complete contour, which is scanned in a single pass.
+      const int num_passes = s.lasym ? 1 : 2;
+      const int num_theta = s.lasym ? s.nThetaEff : s.nThetaReduced;
+      for (int icount = 0; icount < num_passes; ++icount) {
         int k1 = k;
         int t1 = 1;
         if (icount == 1) {
@@ -3982,7 +4528,7 @@ vmecpp::ComputeThreed1GeometricMagneticQuantities(
           t1 = -1;
         }
 
-        for (int l = 0; l < s.nThetaReduced; ++l) {
+        for (int l = 0; l < num_theta; ++l) {
           const int l_off = (jF * s.nZeta + k1) * s.nThetaEff + l;
 
           const double yr1u = vmec_internal_results.r_e(l_off) +
@@ -3993,26 +4539,12 @@ vmecpp::ComputeThreed1GeometricMagneticQuantities(
                                         vmec_internal_results.z_o(l_off));
 
           if (yz1u >= maximum_z) {
-            maximum_z = std::abs(yz1u);
+            maximum_z = yz1u;
             rzmax = yr1u;
-          } else if (yz1u <= minimum_z) {
-            minimum_z = yz1u;
-
-            // TODO(jons): these seem to not be used anywhere in Fortran VMEC?
-            // rzmin = yr1u;
           }
-
-          if (yr1u >= maximum_x) {
-            maximum_x = yr1u;
-
-            // TODO(jons): these seem to not be used anywhere  in Fortran VMEC?
-            // zxmax = yz1u;
-          } else if (yr1u <= minimum_x) {
-            minimum_x = yr1u;
-
-            // TODO(jons): these seem to not be used anywhere in Fortran VMEC?
-            // zxmin = yz1u;
-          }
+          minimum_z = std::min(minimum_z, yz1u);
+          maximum_r = std::max(maximum_r, yr1u);
+          minimum_r = std::min(minimum_r, yr1u);
         }  // l
       }  // icount
 
@@ -4034,17 +4566,17 @@ vmecpp::ComputeThreed1GeometricMagneticQuantities(
       result.ygeo[nplanes * fc.ns + jF] = (xmidb - xmida) / 2.0;
 
       result.yinden[nplanes * fc.ns + jF] =
-          (xmida - minimum_x) / (maximum_x - minimum_x);
+          (xmida - minimum_r) / (maximum_r - minimum_r);
 
       result.yellip[nplanes * fc.ns + jF] =
-          (maximum_z - minimum_z) / (maximum_x - minimum_x);
+          (maximum_z - minimum_z) / (maximum_r - minimum_r);
 
       result.ytrian[nplanes * fc.ns + jF] =
-          (rgeo - rzmax) / (maximum_x - minimum_x);
+          (rgeo - rzmax) / (maximum_r - minimum_r);
 
       const double r_axis = vmec_internal_results.r_e(k * s.nThetaEff + 0);
       result.yshift[nplanes * fc.ns + jF] =
-          (r_axis - rgeo) / (maximum_x - minimum_x);
+          (r_axis - rgeo) / (maximum_r - minimum_r);
     }  // jF
   }  // nplanes
 
@@ -4138,7 +4670,10 @@ vmecpp::Threed1Betas vmecpp::ComputeThreed1Betas(
   result.betapol = threed1_geomag.betapol;
   result.betator = threed1_geomag.betator;
 
-  // TODO(jons): should this maybe be bsubvvac ?
+  // rBtor, not bSubVVac: the two are the plasma-side and vacuum-side
+  // estimates of the same R B_phi at the boundary, and the solver already
+  // requires them to agree in sign. Only rBtor exists for a fixed-boundary
+  // run, where nothing fills bSubVVac.
   result.rbtor = handover_storage.rBtor;
   result.betaxis = threed1_first_table_intermediate.beta_axis;
   result.betstr =
@@ -4166,7 +4701,7 @@ vmecpp::Threed1ShafranovIntegrals vmecpp::ComputeThreed1ShafranovIntegrals(
   // Phys. Fluids B, Vol 5 (1993) p 3121, Eq. 9a-9d
   std::vector<double> bpol2vac(s.nZnT, 0.0);
   if (fc.lfreeb &&
-      vacuum_pressure_state == vmecpp::VacuumPressureState::kActive) {
+      vacuum_pressure_state >= vmecpp::VacuumPressureState::kActive) {
     for (int l = 0; l < s.nThetaEff; ++l) {
       for (int k = 0; k < s.nZeta; ++k) {
         // FIXME(eguiraud) slow loop for nestor
@@ -4276,13 +4811,15 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
     const VmecINDATA& indata, const Sizes& s, const FourierBasisFastPoloidal& t,
     const FlowControl& fc, const VmecConstants& constants,
     const HandoverStorage& handover_storage, const std::string& mgrid_mode,
-    VmecInternalResults& m_vmec_internal_results, const BSubSHalf& bsubs_half,
+    const std::vector<std::string>& coil_group_names,
+    VmecInternalResults& m_vmec_internal_results, const BSubSFull& bsubs_full,
     const MercierFileContents& mercier, const JxBOutFileContents& jxbout,
     const Threed1FirstTableIntermediate& threed1_first_table_intermediate,
     const Threed1FirstTable& threed1_first_table,
     const Threed1GeometricAndMagneticQuantities& threed1_geomag,
     const Threed1AxisGeometry& threed1_axis, const Threed1Betas& threed1_betas,
-    VmecStatus vmec_status, int iter2) {
+    const Threed1FreeBoundary& threed1_free_boundary, VmecStatus vmec_status,
+    int iter2) {
   // THIS SUBROUTINE CREATES THE FILE WOUT.
   // IT CONTAINS THE CYLINDRICAL COORDINATE SPECTRAL COEFFICIENTS
   // RMN,ZMN (full), LMN (half_mesh - CONVERTED FROM INTERNAL full
@@ -4355,8 +4892,8 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
   wout.ns = fc.ns;
   wout.ftolv = fc.ftolv;
 
-  // TODO(jons): Technically, this is not an input but an output (should go into
-  // output data section).
+  // niter is an output rather than an input echo. It stays in this group
+  // because the wout layout is fixed by what Fortran VMEC writes.
   wout.niter = iter2;
 
   wout.lfreeb = indata.lfreeb;
@@ -4418,6 +4955,7 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
   wout.fsqt = wout.force_residual_r + wout.force_residual_z +
               wout.force_residual_lambda;
   wout.delbsq = ToEigenVector(fc.delbsq);
+  wout.lcfs_force = ToEigenVector(fc.lcfs_force_timetrace);
   // Convert status codes to integer values
   wout.restart_reason_timetrace =
       Eigen::VectorXi::Zero(fc.restart_reasons.size());
@@ -4432,9 +4970,10 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
   if (wout.wdot.size() > 1) {
     // Compute decay rate wdot = -W/dt = (W[1:] - W[0:]) / W[1:]
     wout.wdot.tail(wout.wdot.size() - 1) =
-        (wout.wdot.tail(wout.wdot.size() - 1) -
-         wout.wdot.head(wout.wdot.size() - 1))
-            .cwiseQuotient(wout.wdot.tail(wout.wdot.size() - 1));
+        ((wout.wdot.tail(wout.wdot.size() - 1) -
+          wout.wdot.head(wout.wdot.size() - 1))
+             .cwiseQuotient(wout.wdot.tail(wout.wdot.size() - 1)))
+            .eval();
   }
   // -------------------
   // one-dimensional array quantities
@@ -4498,7 +5037,30 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
 
   wout.equif = threed1_first_table.radial_force;
 
-  // TODO(jons): curlabel, potvac: once free-boundary works
+  // potvac is stored at the lasym size 2 * mnpd; the cos(mu-nv) half stays zero
+  // for a stellarator-symmetric run, matching the Fortran wout layout. A
+  // fixed-boundary run leaves it empty, as Fortran VMEC does.
+  const Eigen::VectorXd& vacuum_potential = handover_storage.vacuum_potential;
+  if (vacuum_potential.size() > 0) {
+    const int nf = handover_storage.vacuum_ntor;
+    const int mf = handover_storage.vacuum_mpol + 1;
+    const int mnpd = (2 * nf + 1) * (mf + 1);
+    wout.potvac = VectorXd::Zero(2 * mnpd);
+    if (vacuum_potential.size() <= wout.potvac.size()) {
+      wout.potvac.head(vacuum_potential.size()) = vacuum_potential;
+    }
+
+    // Nestor walks mn with m fastest; xnpot carries the nfp factor, like xn.
+    wout.xmpot = Eigen::VectorXi::Zero(mnpd);
+    wout.xnpot = Eigen::VectorXi::Zero(mnpd);
+    for (int mn = 0; mn < mnpd; ++mn) {
+      wout.xmpot[mn] = mn % (mf + 1);
+      wout.xnpot[mn] = (mn / (mf + 1) - nf) * s.nfp;
+    }
+  }
+
+  // coil group names, one per external current, as read from the mgrid file
+  wout.curlabel = coil_group_names;
 
   // -------------------
   // mode numbers for Fourier coefficient arrays below
@@ -4542,6 +5104,8 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
   // MUST CONVERT m=1 MODES... FROM INTERNAL TO PHYSICAL FORM
   // Extrapolation of m=0 Lambda (cs) modes, which are not evolved at j=1, done
   // in CONVERT
+  // same map as FourierCoeffs::m1Constraint with scaling factor 1
+  const double sigma = -m_vmec_internal_results.sign_of_jacobian;
   if (s.lthreed) {
     for (int jF = 0; jF < fc.ns; ++jF) {
       for (int n = 0; n < s.ntor + 1; ++n) {
@@ -4550,9 +5114,9 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
 
         const double old_rss = m_vmec_internal_results.rmnss(idx_fc);
         m_vmec_internal_results.rmnss(idx_fc) =
-            (old_rss + m_vmec_internal_results.zmncs(idx_fc));
+            (old_rss + sigma * m_vmec_internal_results.zmncs(idx_fc));
         m_vmec_internal_results.zmncs(idx_fc) =
-            (old_rss - m_vmec_internal_results.zmncs(idx_fc));
+            (sigma * old_rss - m_vmec_internal_results.zmncs(idx_fc));
       }  // n
     }  // jF
   }
@@ -4668,6 +5232,9 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
 
   // COMPUTE |B| = SQRT(|B|**2) and store in bsq, bsqa
   std::vector<double> magnetic_pressure((fc.ns - 1) * s.nZnT, 0.0);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(fc.max_threads())
+#endif
   for (int jH = 0; jH < fc.ns - 1; ++jH) {
     for (int kl = 0; kl < s.nZnT; ++kl) {
       const int idx_kl = jH * s.nZnT + kl;
@@ -4678,19 +5245,11 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
     }  // kl
   }  // jH
 
-  double tmult = 0.5;
-  if (s.lasym) {
-    // Changed integration norm in fixaray, SPH012314
-    // TODO(jons): figure out how this works with running a symmetric case in
-    // lasym=true mode
-    // -> should agree, but I suspect that
-    // https://github.com/ORNL-Fusion/PARVMEC/issues/21
-    //    has not been fixed yet for educational_VMEC.
-    tmult *= 2.0;
-
-    // Symoutput functionality is implemented inline in the Fourier transform
-    // loop below
-  }
+  // The Nyquist-grid forward transform below sums over the reduced poloidal
+  // range [0, nThetaReduced) for both parities; the symmetric and antisymmetric
+  // parts are split inline in the loop (symoutput). The 0.5 integration norm is
+  // therefore the same with or without lasym.
+  const double tmult = 0.5;
 
   // -------------------
   // Fourier-transform derived quantities for each surface individually
@@ -4701,13 +5260,6 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
   wout.bsubumnc = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
   wout.bsubvmnc = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
 
-  // Note: bsubsmns is a half-grid quantity,
-  // but stored in Fortran VMEC fashion offset by 1 index to the right,
-  // in order to also have the (wrong) extrapolation
-  // beyond the axis on the j=0 grid point
-  // for backwards compatibility.
-  wout.bsubsmns = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
-
   wout.bsupumnc = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
   wout.bsupvmnc = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
 
@@ -4717,113 +5269,428 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
     wout.bmns = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
     wout.bsubumns = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
     wout.bsubvmns = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
-    wout.bsubsmnc = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
     wout.bsupumns = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
     wout.bsupvmns = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
   }
-  for (int jH = 0; jH < fc.ns - 1; ++jH) {
-    for (int mn_nyq = 0; mn_nyq < s.mnmax_nyq; ++mn_nyq) {
-      const int m = wout.xm_nyq[mn_nyq];
-      const int n = wout.xn_nyq[mn_nyq] / wout.nfp;
-      const int abs_n = std::abs(n);
-      const int sign_n = signum(n);
+  // Following is a parallelized, two-phase separable DFT that corresponds to
+  // The original loop:
+  //
+  //   for jH: for mn_nyq: for l: for k:
+  //     accum += kernel(mn_nyq, l, k) * field(jH, k, l)
+  //
+  // just split into
+  //
+  //   Phase 1 (poloidal): for each (m, k),
+  //     Fc[m,k] = sum_l  cosmui[m,l] * field(jH, k, l)
+  //     Fs[m,k] = sum_l sinmui[m,l] * field(jH, k, l)
+  //
+  //   Phase 2 (toroidal): for each mode (mn_nyq = (m,n)),
+  //     result = dmult * sum_k ( cosnv[k,n]*Fc[m,k] + sign_n*sinnv[k,n]*Fs[m,k]
+  //     )
+  const int partial_sum_size = (s.mnyq + 1) * s.nZeta;
 
-      double dmult = t.mscale[m] * t.nscale[abs_n] * tmult;
-      if (m == 0 || n == 0) {
-        dmult *= 2.0;
-      }
+#ifdef _OPENMP
+#pragma omp parallel num_threads(fc.max_threads())
+  {
+#endif
+    std::vector<double> Fc_gsqrt(partial_sum_size), Fs_gsqrt(partial_sum_size),
+        Fc_bmnc(partial_sum_size), Fs_bmnc(partial_sum_size),
+        Fc_bsubu(partial_sum_size), Fs_bsubu(partial_sum_size),
+        Fc_bsubv(partial_sum_size), Fs_bsubv(partial_sum_size),
+        Fc_bsupu(partial_sum_size), Fs_bsupu(partial_sum_size),
+        Fc_bsupv(partial_sum_size), Fs_bsupv(partial_sum_size);
+    // Asymmetric partial sums (only populated when lasym=true).
+    std::vector<double> Fc_gsqrt_a, Fs_gsqrt_a;
+    std::vector<double> Fc_bmnc_a, Fs_bmnc_a;
+    std::vector<double> Fc_bsubu_a, Fs_bsubu_a;
+    std::vector<double> Fc_bsubv_a, Fs_bsubv_a;
+    std::vector<double> Fc_bsupu_a, Fs_bsupu_a;
+    std::vector<double> Fc_bsupv_a, Fs_bsupv_a;
+    if (s.lasym) {
+      Fc_gsqrt_a.resize(partial_sum_size);
+      Fs_gsqrt_a.resize(partial_sum_size);
+      Fc_bmnc_a.resize(partial_sum_size);
+      Fs_bmnc_a.resize(partial_sum_size);
+      Fc_bsubu_a.resize(partial_sum_size);
+      Fs_bsubu_a.resize(partial_sum_size);
+      Fc_bsubv_a.resize(partial_sum_size);
+      Fs_bsubv_a.resize(partial_sum_size);
+      Fc_bsupu_a.resize(partial_sum_size);
+      Fs_bsupu_a.resize(partial_sum_size);
+      Fc_bsupv_a.resize(partial_sum_size);
+      Fs_bsupv_a.resize(partial_sum_size);
+    }
 
-      // perform Fourier integrals
-      for (int l = 0; l < s.nThetaReduced; ++l) {
-        const int ml = m * s.nThetaReduced + l;
+#ifdef _OPENMP
+#pragma omp for
+#endif
+    for (int jH = 0; jH < fc.ns - 1; ++jH) {
+      // poloidal partial DFT
+      for (int m = 0; m <= s.mnyq; ++m) {
+        const int m_nzeta_p1 = m * s.nZeta;
         for (int k = 0; k < s.nZeta; ++k) {
-          // FIXME(eguiraud) slow loop
-          const int kn = k * (s.nnyq2 + 1) + abs_n;
+          double fc_gsqrt = 0.0, fs_gsqrt = 0.0;
+          double fc_bmnc = 0.0, fs_bmnc = 0.0;
+          double fc_bsubu = 0.0, fs_bsubu = 0.0;
+          double fc_bsubv = 0.0, fs_bsubv = 0.0;
+          double fc_bsupu = 0.0, fs_bsupu = 0.0;
+          double fc_bsupv = 0.0, fs_bsupv = 0.0;
 
-          // cos(mu - nv)
-          const double tcosi = dmult * (cosmui[ml] * cosnv[kn] +
-                                        sign_n * t.sinmui[ml] * t.sinnv[kn]);
-
-          // sin(mu - nv)
-          const double tsini = dmult * (t.sinmui[ml] * cosnv[kn] -
-                                        sign_n * cosmui[ml] * t.sinnv[kn]);
-
-          const int idx_kl = (jH * s.nZeta + k) * s.nThetaEff + l;
-          wout.gmnc(mn_nyq, jH + 1) +=
-              tcosi * m_vmec_internal_results.gsqrt(idx_kl);
-          wout.bmnc(mn_nyq, jH + 1) += tcosi * magnetic_pressure[idx_kl];
-          wout.bsubumnc(mn_nyq, jH + 1) +=
-              tcosi * m_vmec_internal_results.bsubu(idx_kl);
-          wout.bsubvmnc(mn_nyq, jH + 1) +=
-              tcosi * m_vmec_internal_results.bsubv(idx_kl);
-          wout.bsubsmns(mn_nyq, jH + 1) +=
-              tsini * bsubs_half.bsubs_half(idx_kl);
-          wout.bsupumnc(mn_nyq, jH + 1) +=
-              tcosi * m_vmec_internal_results.bsupu(idx_kl);
-          wout.bsupvmnc(mn_nyq, jH + 1) +=
-              tcosi * m_vmec_internal_results.bsupv(idx_kl);
-
-          // Add asymmetric contributions for lasym=true cases
+          int k_rev = 0;
+          double fc_gsqrt_a = 0.0, fs_gsqrt_a = 0.0;
+          double fc_bmnc_a = 0.0, fs_bmnc_a = 0.0;
+          double fc_bsubu_a = 0.0, fs_bsubu_a = 0.0;
+          double fc_bsubv_a = 0.0, fs_bsubv_a = 0.0;
+          double fc_bsupu_a = 0.0, fs_bsupu_a = 0.0;
+          double fc_bsupv_a = 0.0, fs_bsupv_a = 0.0;
           if (s.lasym) {
-            // Compute asymmetric parts for sin Fourier modes
-            const int k_rev = (s.nZeta - k) % s.nZeta;
-            const int l_rev = (s.nThetaEff - l) % s.nThetaEff;
-            const int idx_kl_rev = (jH * s.nZeta + k_rev) * s.nThetaEff + l_rev;
+            k_rev = (s.nZeta - k) % s.nZeta;
+          }
 
-            // Asymmetric quantities for sin modes
-            const double gsqrt_asym =
-                0.5 * (m_vmec_internal_results.gsqrt(idx_kl) -
-                       m_vmec_internal_results.gsqrt(idx_kl_rev));
-            const double bmagn_asym = 0.5 * (magnetic_pressure[idx_kl] -
-                                             magnetic_pressure[idx_kl_rev]);
-            const double bsubu_asym =
-                0.5 * (m_vmec_internal_results.bsubu(idx_kl) -
-                       m_vmec_internal_results.bsubu(idx_kl_rev));
-            const double bsubv_asym =
-                0.5 * (m_vmec_internal_results.bsubv(idx_kl) -
-                       m_vmec_internal_results.bsubv(idx_kl_rev));
-            const double bsupu_asym =
-                0.5 * (m_vmec_internal_results.bsupu(idx_kl) -
-                       m_vmec_internal_results.bsupu(idx_kl_rev));
-            const double bsupv_asym =
-                0.5 * (m_vmec_internal_results.bsupv(idx_kl) -
-                       m_vmec_internal_results.bsupv(idx_kl_rev));
+          for (int l = 0; l < s.nThetaReduced; ++l) {
+            const int ml = m * s.nThetaReduced + l;
+            const int idx_kl = (jH * s.nZeta + k) * s.nThetaEff + l;
+            const double cmu = cosmui[ml];
+            const double smu = t.sinmui[ml];
 
-            // Special case for bsubs: reversed symmetry (cos mode)
-            const double bsubs_asym = 0.5 * (bsubs_half.bsubs_half(idx_kl) +
-                                             bsubs_half.bsubs_half(idx_kl_rev));
+            double g = m_vmec_internal_results.gsqrt(idx_kl);
+            double mp = magnetic_pressure[idx_kl];
+            double bu = m_vmec_internal_results.bsubu(idx_kl);
+            double bv = m_vmec_internal_results.bsubv(idx_kl);
+            double bpu = m_vmec_internal_results.bsupu(idx_kl);
+            double bpv = m_vmec_internal_results.bsupv(idx_kl);
 
-            // Add asymmetric contributions to sin arrays
-            wout.gmns(mn_nyq, jH + 1) += tsini * gsqrt_asym;
-            wout.bmns(mn_nyq, jH + 1) += tsini * bmagn_asym;
-            wout.bsubumns(mn_nyq, jH + 1) += tsini * bsubu_asym;
-            wout.bsubvmns(mn_nyq, jH + 1) += tsini * bsubv_asym;
-            wout.bsubsmnc(mn_nyq, jH + 1) +=
-                tcosi * bsubs_asym;  // cos mode for bsubs
-            wout.bsupumns(mn_nyq, jH + 1) += tsini * bsupu_asym;
-            wout.bsupvmns(mn_nyq, jH + 1) += tsini * bsupv_asym;
+            if (s.lasym) {
+              // symoutput: on the reduced theta interval, the cos(mu-nv)
+              // coefficients come from the stellarator-symmetric projection
+              // 0.5 * (F(u,v) + F(-u,-v)) and the sin(mu-nv) coefficients
+              // from the antisymmetric projection 0.5 * (F(u,v) - F(-u,-v)).
+              const int l_rev = (s.nThetaEff - l) % s.nThetaEff;
+              const int idx_kl_rev =
+                  (jH * s.nZeta + k_rev) * s.nThetaEff + l_rev;
+
+              const double g_rev = m_vmec_internal_results.gsqrt(idx_kl_rev);
+              const double mp_rev = magnetic_pressure[idx_kl_rev];
+              const double bu_rev = m_vmec_internal_results.bsubu(idx_kl_rev);
+              const double bv_rev = m_vmec_internal_results.bsubv(idx_kl_rev);
+              const double bpu_rev = m_vmec_internal_results.bsupu(idx_kl_rev);
+              const double bpv_rev = m_vmec_internal_results.bsupv(idx_kl_rev);
+
+              const double g_a = 0.5 * (g - g_rev);
+              const double mp_a = 0.5 * (mp - mp_rev);
+              const double bu_a = 0.5 * (bu - bu_rev);
+              const double bv_a = 0.5 * (bv - bv_rev);
+              const double bpu_a = 0.5 * (bpu - bpu_rev);
+              const double bpv_a = 0.5 * (bpv - bpv_rev);
+
+              g = 0.5 * (g + g_rev);
+              mp = 0.5 * (mp + mp_rev);
+              bu = 0.5 * (bu + bu_rev);
+              bv = 0.5 * (bv + bv_rev);
+              bpu = 0.5 * (bpu + bpu_rev);
+              bpv = 0.5 * (bpv + bpv_rev);
+
+              fc_gsqrt_a += cmu * g_a;
+              fs_gsqrt_a += smu * g_a;
+              fc_bmnc_a += cmu * mp_a;
+              fs_bmnc_a += smu * mp_a;
+              fc_bsubu_a += cmu * bu_a;
+              fs_bsubu_a += smu * bu_a;
+              fc_bsubv_a += cmu * bv_a;
+              fs_bsubv_a += smu * bv_a;
+              fc_bsupu_a += cmu * bpu_a;
+              fs_bsupu_a += smu * bpu_a;
+              fc_bsupv_a += cmu * bpv_a;
+              fs_bsupv_a += smu * bpv_a;
+            }
+
+            fc_gsqrt += cmu * g;
+            fs_gsqrt += smu * g;
+            fc_bmnc += cmu * mp;
+            fs_bmnc += smu * mp;
+            fc_bsubu += cmu * bu;
+            fs_bsubu += smu * bu;
+            fc_bsubv += cmu * bv;
+            fs_bsubv += smu * bv;
+            fc_bsupu += cmu * bpu;
+            fs_bsupu += smu * bpu;
+            fc_bsupv += cmu * bpv;
+            fs_bsupv += smu * bpv;
+          }  // l
+
+          const int idx_mk = m_nzeta_p1 + k;
+          Fc_gsqrt[idx_mk] = fc_gsqrt;
+          Fs_gsqrt[idx_mk] = fs_gsqrt;
+          Fc_bmnc[idx_mk] = fc_bmnc;
+          Fs_bmnc[idx_mk] = fs_bmnc;
+          Fc_bsubu[idx_mk] = fc_bsubu;
+          Fs_bsubu[idx_mk] = fs_bsubu;
+          Fc_bsubv[idx_mk] = fc_bsubv;
+          Fs_bsubv[idx_mk] = fs_bsubv;
+          Fc_bsupu[idx_mk] = fc_bsupu;
+          Fs_bsupu[idx_mk] = fs_bsupu;
+          Fc_bsupv[idx_mk] = fc_bsupv;
+          Fs_bsupv[idx_mk] = fs_bsupv;
+          if (s.lasym) {
+            Fc_gsqrt_a[idx_mk] = fc_gsqrt_a;
+            Fs_gsqrt_a[idx_mk] = fs_gsqrt_a;
+            Fc_bmnc_a[idx_mk] = fc_bmnc_a;
+            Fs_bmnc_a[idx_mk] = fs_bmnc_a;
+            Fc_bsubu_a[idx_mk] = fc_bsubu_a;
+            Fs_bsubu_a[idx_mk] = fs_bsubu_a;
+            Fc_bsubv_a[idx_mk] = fc_bsubv_a;
+            Fs_bsubv_a[idx_mk] = fs_bsubv_a;
+            Fc_bsupu_a[idx_mk] = fc_bsupu_a;
+            Fs_bsupu_a[idx_mk] = fs_bsupu_a;
+            Fc_bsupv_a[idx_mk] = fc_bsupv_a;
+            Fs_bsupv_a[idx_mk] = fs_bsupv_a;
           }
         }  // k
-      }  // l
-    }  // mn_nyq
-  }  // jH
+      }  // m
 
-  // Note that bsubs in wrout.f in Fortran VMEC is on the half-grid,
-  // as it is computed from bsup(u,v) (both of which are on the half-grid)
-  // and the metric elements g_su and g_sv, which are also on the half-grid.
-  // The wout file attributes document bsubsmns to be on the full-grid though,
-  // and an extrapolation towards the axis as if bsubsmns was on the full grid
-  // is done, in Fortran VMEC. For now, we replicate the axis extrapolation
-  // (which is wrong, because it extrapolates one full grid step further than
-  // the innermost half-grid point, i.e., from s=0.5 and s=1.5 to s=-0.5, i.e.,
-  // beyond the magnetic axis) to be consistent with Fortran VMEC, but will have
-  // to revisit this later. Also note that a full-grid version of bsubs is
-  // computed in jxbforce, and is available in the jxbout file contents in
-  // realspace as bsubs3.
-  for (int mn_nyq = 0; mn_nyq < s.mnmax_nyq; ++mn_nyq) {
-    wout.bsubsmns(mn_nyq, 0) =
-        2.0 * wout.bsubsmns(mn_nyq, 1) - wout.bsubsmns(mn_nyq, 2);
-  }  // mn_nyq
+      // toroidal DFT
+      for (int mn_nyq = 0; mn_nyq < s.mnmax_nyq; ++mn_nyq) {
+        const int m = wout.xm_nyq[mn_nyq];
+        const int n = wout.xn_nyq[mn_nyq] / wout.nfp;
+        const int abs_n = std::abs(n);
+        const int sign_n = signum(n);
+        double dmult = t.mscale[m] * t.nscale[abs_n] * tmult;
+        if (m == 0 || n == 0) {
+          dmult *= 2.0;
+        }
+        const int m_nzeta = m * s.nZeta;
+
+        double acc_gmnc = 0.0, acc_bmnc = 0.0, acc_bsubumnc = 0.0,
+               acc_bsubvmnc = 0.0, acc_bsupumnc = 0.0, acc_bsupvmnc = 0.0;
+
+        for (int k = 0; k < s.nZeta; ++k) {
+          const int kn = k * (s.nnyq2 + 1) + abs_n;
+          const double cnv = cosnv[kn];
+          const double snv = t.sinnv[kn];
+          const int idx_mk = m_nzeta + k;
+
+          // cos(mu-nv) kernel: cnv*Fc + sign_n*snv*Fs
+          acc_gmnc += cnv * Fc_gsqrt[idx_mk] + sign_n * snv * Fs_gsqrt[idx_mk];
+          acc_bmnc += cnv * Fc_bmnc[idx_mk] + sign_n * snv * Fs_bmnc[idx_mk];
+          acc_bsubumnc +=
+              cnv * Fc_bsubu[idx_mk] + sign_n * snv * Fs_bsubu[idx_mk];
+          acc_bsubvmnc +=
+              cnv * Fc_bsubv[idx_mk] + sign_n * snv * Fs_bsubv[idx_mk];
+          acc_bsupumnc +=
+              cnv * Fc_bsupu[idx_mk] + sign_n * snv * Fs_bsupu[idx_mk];
+          acc_bsupvmnc +=
+              cnv * Fc_bsupv[idx_mk] + sign_n * snv * Fs_bsupv[idx_mk];
+        }  // k
+
+        wout.gmnc(mn_nyq, jH + 1) = dmult * acc_gmnc;
+        wout.bmnc(mn_nyq, jH + 1) = dmult * acc_bmnc;
+        wout.bsubumnc(mn_nyq, jH + 1) = dmult * acc_bsubumnc;
+        wout.bsubvmnc(mn_nyq, jH + 1) = dmult * acc_bsubvmnc;
+        wout.bsupumnc(mn_nyq, jH + 1) = dmult * acc_bsupumnc;
+        wout.bsupvmnc(mn_nyq, jH + 1) = dmult * acc_bsupvmnc;
+
+        if (s.lasym) {
+          double acc_gmns = 0.0;
+          double acc_bmns = 0.0;
+          double acc_bsubumns = 0.0;
+          double acc_bsubvmns = 0.0;
+          double acc_bsupumns = 0.0;
+          double acc_bsupvmns = 0.0;
+
+          for (int k = 0; k < s.nZeta; ++k) {
+            const int kn = k * (s.nnyq2 + 1) + abs_n;
+            const double cnv = cosnv[kn];
+            const double snv = t.sinnv[kn];
+            const int idx_mk = m_nzeta + k;
+
+            // sin(mu-nv) kernel for antisymmetric fields
+            acc_gmns +=
+                cnv * Fs_gsqrt_a[idx_mk] - sign_n * snv * Fc_gsqrt_a[idx_mk];
+            acc_bmns +=
+                cnv * Fs_bmnc_a[idx_mk] - sign_n * snv * Fc_bmnc_a[idx_mk];
+            acc_bsubumns +=
+                cnv * Fs_bsubu_a[idx_mk] - sign_n * snv * Fc_bsubu_a[idx_mk];
+            acc_bsubvmns +=
+                cnv * Fs_bsubv_a[idx_mk] - sign_n * snv * Fc_bsubv_a[idx_mk];
+            acc_bsupumns +=
+                cnv * Fs_bsupu_a[idx_mk] - sign_n * snv * Fc_bsupu_a[idx_mk];
+            acc_bsupvmns +=
+                cnv * Fs_bsupv_a[idx_mk] - sign_n * snv * Fc_bsupv_a[idx_mk];
+          }  // k
+
+          wout.gmns(mn_nyq, jH + 1) = dmult * acc_gmns;
+          wout.bmns(mn_nyq, jH + 1) = dmult * acc_bmns;
+          wout.bsubumns(mn_nyq, jH + 1) = dmult * acc_bsubumns;
+          wout.bsubvmns(mn_nyq, jH + 1) = dmult * acc_bsubvmns;
+          wout.bsupumns(mn_nyq, jH + 1) = dmult * acc_bsupumns;
+          wout.bsupvmns(mn_nyq, jH + 1) = dmult * acc_bsupvmns;
+        }
+      }  // mn_nyq
+    }  // jH
+
+#ifdef _OPENMP
+  }  // omp parallel
+#endif
+
+  // -------------------
+  // Full-grid covariant B_s, as in jxbforce of PARVMEC (VMEC 8.52 writes the
+  // half-grid B_s instead): the forward sine transform of bsubs_full
+  // (PutBSubSOnFullGrid or the lbsubs solve, then ExtrapolateBSubS).
+  wout.bsubsmns = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
+  if (s.lasym) {
+    wout.bsubsmnc = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
+  }
+  // Use the same two-phase separable DFT as the half-grid loop above,
+  // parallelised over full-grid surfaces jF.
+#ifdef _OPENMP
+#pragma omp parallel num_threads(fc.max_threads())
+  {
+#endif
+    std::vector<double> Fc_bsubs_full(partial_sum_size),
+        Fs_bsubs_full(partial_sum_size);
+    // Asymmetric partial sums (only populated when lasym=true).
+    std::vector<double> Fc_bsubs_full_a, Fs_bsubs_full_a;
+    if (s.lasym) {
+      Fc_bsubs_full_a.resize(partial_sum_size);
+      Fs_bsubs_full_a.resize(partial_sum_size);
+    }
+
+#ifdef _OPENMP
+#pragma omp for
+#endif
+    for (int jF = 0; jF < fc.ns; ++jF) {
+      std::fill(Fc_bsubs_full.begin(), Fc_bsubs_full.end(), 0.0);
+      std::fill(Fs_bsubs_full.begin(), Fs_bsubs_full.end(), 0.0);
+      if (s.lasym) {
+        std::fill(Fc_bsubs_full_a.begin(), Fc_bsubs_full_a.end(), 0.0);
+        std::fill(Fs_bsubs_full_a.begin(), Fs_bsubs_full_a.end(), 0.0);
+      }
+
+      // Phase 1: poloidal partial DFT
+      for (int m = 0; m <= s.mnyq; ++m) {
+        const int m_nzeta = m * s.nZeta;
+        for (int k = 0; k < s.nZeta; ++k) {
+          double fc = 0.0, fs = 0.0;
+          double fc_a = 0.0, fs_a = 0.0;
+          int k_rev = 0;
+          if (s.lasym) {
+            k_rev = (s.nZeta - k) % s.nZeta;
+          }
+          for (int l = 0; l < s.nThetaReduced; ++l) {
+            const int ml = m * s.nThetaReduced + l;
+            const int idx_kl = (jF * s.nZeta + k) * s.nThetaEff + l;
+            double bs = bsubs_full.bsubs_full(idx_kl);
+            if (s.lasym) {
+              // symoutput parity split for B_s: the sin(mu-nv) coefficients
+              // come from 0.5 * (F(u,v) - F(-u,-v)) and the cos(mu-nv)
+              // coefficients from 0.5 * (F(u,v) + F(-u,-v)).
+              const int l_rev = (s.nThetaEff - l) % s.nThetaEff;
+              const int idx_kl_rev =
+                  (jF * s.nZeta + k_rev) * s.nThetaEff + l_rev;
+              const double bs_rev = bsubs_full.bsubs_full(idx_kl_rev);
+              const double bs_a = 0.5 * (bs + bs_rev);
+              bs = 0.5 * (bs - bs_rev);
+              fc_a += cosmui[ml] * bs_a;
+              fs_a += t.sinmui[ml] * bs_a;
+            }
+            fc += cosmui[ml] * bs;
+            fs += t.sinmui[ml] * bs;
+          }  // l
+          Fc_bsubs_full[m_nzeta + k] = fc;
+          Fs_bsubs_full[m_nzeta + k] = fs;
+          if (s.lasym) {
+            Fc_bsubs_full_a[m_nzeta + k] = fc_a;
+            Fs_bsubs_full_a[m_nzeta + k] = fs_a;
+          }
+        }  // k
+      }  // m
+
+      // Phase 2: toroidal DFT
+      for (int mn_nyq = 0; mn_nyq < s.mnmax_nyq; ++mn_nyq) {
+        const int m = wout.xm_nyq[mn_nyq];
+        const int n = wout.xn_nyq[mn_nyq] / wout.nfp;
+        const int abs_n = std::abs(n);
+        const int sign_n = signum(n);
+        double dmult = t.mscale[m] * t.nscale[abs_n] * tmult;
+        if (m == 0 || n == 0) {
+          dmult *= 2.0;
+        }
+        const int m_nzeta = m * s.nZeta;
+
+        double acc = 0.0;
+        double acc_a = 0.0;
+        for (int k = 0; k < s.nZeta; ++k) {
+          const int kn = k * (s.nnyq2 + 1) + abs_n;
+          const int idx_mk = m_nzeta + k;
+          // sin(mu-nv) kernel: cosnv*Fs - sign_n*sinnv*Fc
+          acc += cosnv[kn] * Fs_bsubs_full[idx_mk] -
+                 sign_n * t.sinnv[kn] * Fc_bsubs_full[idx_mk];
+          if (s.lasym) {
+            // cos(mu-nv) kernel: cosnv*Fc + sign_n*sinnv*Fs
+            acc_a += cosnv[kn] * Fc_bsubs_full_a[idx_mk] +
+                     sign_n * t.sinnv[kn] * Fs_bsubs_full_a[idx_mk];
+          }
+        }  // k
+        wout.bsubsmns(mn_nyq, jF) = dmult * acc;
+        if (s.lasym) {
+          wout.bsubsmnc(mn_nyq, jF) = dmult * acc_a;
+        }
+      }  // mn_nyq
+    }  // jF
+
+#ifdef _OPENMP
+  }  // omp parallel
+#endif
+
+  if (indata.lbsubs) {
+    // Nyquist sine modes vanish at the sample points, but their derivatives
+    // need not vanish. Recover these coefficients from the solved curl so
+    // that wout retains the derivatives used by jxbout.
+    const RowMatrixXd bsubus = ComputeCovariantBRadialDerivative(
+        s, fc, m_vmec_internal_results, m_vmec_internal_results.bsubu);
+    const RowMatrixXd bsubvs = ComputeCovariantBRadialDerivative(
+        s, fc, m_vmec_internal_results, m_vmec_internal_results.bsubv);
+    const bool toroidal_nyquist = s.nZeta > 1 && s.nZeta % 2 == 0;
+    for (int mn = 0; mn < s.mnmax_nyq; ++mn) {
+      const int m = wout.xm_nyq[mn];
+      const int n = wout.xn_nyq[mn] / s.nfp;
+      const bool n_endpoint =
+          n == 0 || (toroidal_nyquist && std::abs(n) == s.nZeta / 2);
+      const bool poloidal_ghost = m == s.nThetaEven / 2 && n_endpoint;
+      const bool toroidal_ghost = m == 0 && n != 0 && n_endpoint;
+      if (!poloidal_ghost && !toroidal_ghost) {
+        continue;
+      }
+      for (int jF = 1; jF < fc.ns - 1; ++jF) {
+        double projection = 0.0;
+        double norm = 0.0;
+        for (int k = 0; k < s.nZeta; ++k) {
+          for (int l = 0; l < s.nThetaEff; ++l) {
+            const int kl = k * s.nThetaEff + l;
+            const double angle = 2.0 * M_PI *
+                                 (static_cast<double>(m * l) / s.nThetaEven -
+                                  static_cast<double>(n * k) / s.nZeta);
+            const double basis = std::cos(angle);
+            const double derivative =
+                poloidal_ghost ? bsubus(jF, kl) - MU_0 * jxbout.izeta(jF, kl)
+                               : bsubvs(jF, kl) + MU_0 * jxbout.itheta(jF, kl);
+            projection += derivative * basis * s.wInt[l];
+            norm += basis * basis * s.wInt[l];
+          }
+        }
+        wout.bsubsmns(mn, jF) =
+            poloidal_ghost ? projection / (norm * m * (n == 0 ? 1.0 : 2.0))
+                           : -projection / (norm * n * s.nfp);
+      }
+      wout.bsubsmns(mn, 0) =
+          fc.ns < 4 ? wout.bsubsmns(mn, 1)
+                    : 2.0 * wout.bsubsmns(mn, 1) - wout.bsubsmns(mn, 2);
+      wout.bsubsmns(mn, fc.ns - 1) = fc.ns < 4
+                                         ? wout.bsubsmns(mn, 1)
+                                         : 2.0 * wout.bsubsmns(mn, fc.ns - 2) -
+                                               wout.bsubsmns(mn, fc.ns - 3);
+    }
+  }
 
   // -------------------
   // non-stellarator-symmetric Fourier coefficients
@@ -4833,8 +5700,6 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
     wout.zaxis_cc = threed1_axis.zaxis_asym;
 
     // MUST CONVERT m=1 MODES... FROM INTERNAL TO PHYSICAL FORM
-    // Extrapolation of m=0 Lambda (cs) modes, which are not evolved at j=1,
-    // done in CONVERT
     for (int jF = 0; jF < fc.ns; ++jF) {
       for (int n = 0; n < s.ntor + 1; ++n) {
         const int m = 1;
@@ -4842,9 +5707,9 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
 
         const double old_rsc = m_vmec_internal_results.rmnsc(idx_fc);
         m_vmec_internal_results.rmnsc(idx_fc) =
-            (old_rsc + m_vmec_internal_results.zmncc(idx_fc));
+            (old_rsc + sigma * m_vmec_internal_results.zmncc(idx_fc));
         m_vmec_internal_results.zmncc(idx_fc) =
-            (old_rsc - m_vmec_internal_results.zmncc(idx_fc));
+            (sigma * old_rsc - m_vmec_internal_results.zmncc(idx_fc));
       }  // n
     }  // jF
 
@@ -4867,16 +5732,16 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
         mn++;
         const int idx_fc = (jF * (s.ntor + 1) + n) * s.mpol + m_0;
         const double t1 = t.mscale[m_0] * t.nscale[n];
-        rmns1[mn] = t1 * m_vmec_internal_results.rmnsc(idx_fc);
+        zmnc1[mn] = t1 * m_vmec_internal_results.zmncc(idx_fc);
+        lmnc1[mn] = t1 * m_vmec_internal_results.lmncc(idx_fc);
         if (s.lthreed) {
-          zmnc1[mn] = -t1 * m_vmec_internal_results.zmncc(idx_fc);
-          lmnc1[mn] = -t1 * m_vmec_internal_results.lmncc(idx_fc);
+          rmns1[mn] = -t1 * m_vmec_internal_results.rmncs(idx_fc);
         }
-        // NOTE: Z and lambda do not have m=0 contributions in 2D,
-        // since cos(m * theta) == 0 for m = 0
+        // NOTE: R does not have m=0 contributions in 2D,
+        // since sin(m * theta) == 0 for m = 0 and sin(n * zeta) == 0 for n = 0
       }  // n
 
-      // extrapolate to axis if 3D
+      // extrapolate to axis if 3D, as for lmns above
       if (s.lthreed && jF == 0) {
         int mn = -1;
         for (int n = 0; n <= s.ntor; ++n) {
@@ -4884,8 +5749,8 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
           const int idx_ns_1 = (1 * (s.ntor + 1) + n) * s.mpol + m_0;
           const int idx_ns_2 = (2 * (s.ntor + 1) + n) * s.mpol + m_0;
           const double t1 = t.mscale[m_0] * t.nscale[n];
-          lmnc1[mn] = -t1 * (2.0 * m_vmec_internal_results.lmncc(idx_ns_1) -
-                             m_vmec_internal_results.lmncc(idx_ns_2));
+          lmnc1[mn] = t1 * (2.0 * m_vmec_internal_results.lmncc(idx_ns_1) -
+                            m_vmec_internal_results.lmncc(idx_ns_2));
         }  // n
       }
 
@@ -4906,11 +5771,11 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
             lmnc1[mn] = t1 * m_vmec_internal_results.lmncc(idx_fc) / 2.0;
             if (s.lthreed) {
               const int sign_n = signum(n);
-              rmns1[mn] +=
+              rmns1[mn] -=
                   t1 * sign_n * m_vmec_internal_results.rmncs(idx_fc) / 2.0;
-              zmnc1[mn] -=
+              zmnc1[mn] +=
                   t1 * sign_n * m_vmec_internal_results.zmnss(idx_fc) / 2.0;
-              lmnc1[mn] -=
+              lmnc1[mn] +=
                   t1 * sign_n * m_vmec_internal_results.lmnss(idx_fc) / 2.0;
             }
           }
@@ -4948,9 +5813,13 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
         }
 
         if (wout.xm[mn] % 2 == 0) {
-          wout.lmnc(mn, jH + 1) = (lmnc_inside + lmnc_outside) * 0.5;
+          // m is even
+          wout.lmnc(mn, jH + 1) = (lmnc_outside + lmnc_inside) / 2.0;
         } else {
-          wout.lmnc(mn, jH + 1) = (lmnc_outside - lmnc_inside) * 0.5;
+          // m is odd
+          const double sm = m_vmec_internal_results.sm[jH];
+          const double sp = m_vmec_internal_results.sp[jH];
+          wout.lmnc(mn, jH + 1) = (sm * lmnc_outside + sp * lmnc_inside) / 2.0;
         }
       }  // mn
     }  // jH
@@ -4959,229 +5828,98 @@ vmecpp::WOutFileContents vmecpp::ComputeWOutFileContents(
   // RESTORE nyq ENDPOINT VALUES
   // --> not needed here, since cosmui and cosnv were duplicated in local scope
 
+  // -------------------
+  // Compute current density Fourier coefficients from covariant B components.
+  // This is a 1:1 port of the Fortran Compute_Currents subroutine.
+  // currXmn == sqrt(g) * J^X, X = theta (u), zeta (v)
+  //
+  // From Ampere's law in flux coordinates:
+  //   sqrt(g) * J^theta = (1/mu0) * (dB_s/dzeta - dB_zeta/ds)
+  //   sqrt(g) * J^zeta  = (1/mu0) * (dB_theta/ds - dB_s/dtheta)
+  //
+  // In Fourier space (combined basis cos(m*theta - n*nfp*zeta)):
+  //   currumnc(m,n) = (1/mu0) * (-n_nfp * Bs - dBzeta_cos/ds)
+  //   currvmnc(m,n) = (1/mu0) * (-m     * Bs + dBtheta_cos/ds)
+  //
+  // B_s is the full-grid bsubsmns, used as is (LIBSTELL read_wout_mod of
+  // VMEC 9.0). Radial derivatives use sqrt(s) regularization for odd-m
+  // modes.
+  {
+    const double ohs = 1.0 / fc.deltaS;
+
+    wout.currumnc = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
+    wout.currvmnc = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
+    if (s.lasym) {
+      wout.currumns = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
+      wout.currvmns = RowMatrixXd::Zero(s.mnmax_nyq, fc.ns);
+    }
+
+    // Interior full-grid points: j_f = 1 .. ns-2
+    // In the wout storage convention (Fortran-style offset by 1),
+    // bsub[uv]*(:, j_f) and bsub[uv]*(:, j_f+1) are the neighboring half-grid
+    // data.
+    // sqrtSH[j_f-1] and sqrtSH[j_f] are the corresponding sqrt(s) values.
+    // sqrtSF[j_f] is the full-grid sqrt(s).
+    for (int j_f = 1; j_f < fc.ns - 1; ++j_f) {
+      const double sqrt_s_half_inner = m_vmec_internal_results.sqrtSH[j_f - 1];
+      const double sqrt_s_half_outer = m_vmec_internal_results.sqrtSH[j_f];
+      const double sqrt_s_full = m_vmec_internal_results.sqrtSF[j_f];
+
+      for (int mn = 0; mn < s.mnmax_nyq; ++mn) {
+        const int m = wout.xm_nyq[mn];
+        const double n_nfp = static_cast<double>(wout.xn_nyq[mn]);
+
+        const double t1 = wout.bsubsmns(mn, j_f);
+        double t2 = 0.0;
+        double t3 = 0.0;
+
+        t2 = HalfGridRadialDerivative(
+            wout.bsubumnc(mn, j_f), wout.bsubumnc(mn, j_f + 1),
+            sqrt_s_half_inner, sqrt_s_half_outer, sqrt_s_full, ohs, m % 2 == 1);
+        t3 = HalfGridRadialDerivative(
+            wout.bsubvmnc(mn, j_f), wout.bsubvmnc(mn, j_f + 1),
+            sqrt_s_half_inner, sqrt_s_half_outer, sqrt_s_full, ohs, m % 2 == 1);
+
+        wout.currumnc(mn, j_f) = -n_nfp * t1 - t3;
+        wout.currvmnc(mn, j_f) = -m * t1 + t2;
+
+        if (s.lasym) {
+          const double t1a = wout.bsubsmnc(mn, j_f);
+          double t2a = 0.0;
+          double t3a = 0.0;
+
+          t2a = HalfGridRadialDerivative(wout.bsubumns(mn, j_f),
+                                         wout.bsubumns(mn, j_f + 1),
+                                         sqrt_s_half_inner, sqrt_s_half_outer,
+                                         sqrt_s_full, ohs, m % 2 == 1);
+          t3a = HalfGridRadialDerivative(wout.bsubvmns(mn, j_f),
+                                         wout.bsubvmns(mn, j_f + 1),
+                                         sqrt_s_half_inner, sqrt_s_half_outer,
+                                         sqrt_s_full, ohs, m % 2 == 1);
+
+          wout.currumns(mn, j_f) = n_nfp * t1a - t3a;
+          wout.currvmns(mn, j_f) = m * t1a + t2a;
+        }
+      }  // mn
+    }  // j_f
+
+    // Axis (j_f=0): extrapolate for m <= 1, zero for m > 1
+    // Edge (j_f=ns-1): linear extrapolation
+    ExtrapolateFullGridEnds(fc.ns, wout.xm_nyq, wout.currumnc);
+    ExtrapolateFullGridEnds(fc.ns, wout.xm_nyq, wout.currvmnc);
+
+    // Divide by mu_0 to convert to SI units (Amperes)
+    wout.currumnc /= MU_0;
+    wout.currvmnc /= MU_0;
+
+    if (s.lasym) {
+      ExtrapolateFullGridEnds(fc.ns, wout.xm_nyq, wout.currumns);
+      ExtrapolateFullGridEnds(fc.ns, wout.xm_nyq, wout.currvmns);
+
+      wout.currumns /= MU_0;
+      wout.currvmns /= MU_0;
+    }
+  }
+
   return wout;
 }  // NOLINT(readability/fn_size)
-
-void vmecpp::CompareWOut(const WOutFileContents& test_wout,
-                         const WOutFileContents& expected_wout,
-                         double tolerance, bool check_equal_niter) {
-  CHECK_EQ(test_wout.signgs, expected_wout.signgs);
-  CHECK_EQ(test_wout.gamma, expected_wout.gamma);
-  CHECK_EQ(test_wout.pcurr_type, expected_wout.pcurr_type);
-  CHECK_EQ(test_wout.pmass_type, expected_wout.pmass_type);
-  CHECK_EQ(test_wout.piota_type, expected_wout.piota_type);
-
-  CHECK(IsVectorCloseRelAbs(expected_wout.am, test_wout.am, tolerance));
-  CHECK(IsVectorCloseRelAbs(expected_wout.ac, test_wout.ac, tolerance));
-  CHECK(IsVectorCloseRelAbs(expected_wout.ai, test_wout.ai, tolerance));
-
-  CHECK_EQ(test_wout.nfp, expected_wout.nfp);
-  CHECK_EQ(test_wout.mpol, expected_wout.mpol);
-  CHECK_EQ(test_wout.ntor, expected_wout.ntor);
-  CHECK_EQ(test_wout.lasym, expected_wout.lasym);
-
-  CHECK_EQ(test_wout.ns, expected_wout.ns);
-  CHECK_EQ(test_wout.ftolv, expected_wout.ftolv);
-  if (check_equal_niter) {
-    CHECK_EQ(test_wout.niter, expected_wout.niter);
-  }
-
-  CHECK_EQ(test_wout.lfreeb, expected_wout.lfreeb);
-  CHECK_EQ(test_wout.mgrid_mode, expected_wout.mgrid_mode);
-
-  // -------------------
-  // scalar quantities
-
-  CHECK(IsCloseRelAbs(expected_wout.wb, test_wout.wb, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.wp, test_wout.wp, tolerance));
-
-  CHECK(IsCloseRelAbs(expected_wout.rmax_surf, test_wout.rmax_surf, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.rmin_surf, test_wout.rmin_surf, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.zmax_surf, test_wout.zmax_surf, tolerance));
-
-  CHECK_EQ(test_wout.mnmax, expected_wout.mnmax);
-  CHECK_EQ(test_wout.mnmax_nyq, expected_wout.mnmax_nyq);
-
-  CHECK_EQ(test_wout.ier_flag, expected_wout.ier_flag);
-
-  CHECK(IsCloseRelAbs(expected_wout.aspect, test_wout.aspect, tolerance));
-
-  CHECK(IsCloseRelAbs(expected_wout.betatotal, test_wout.betatotal, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.betapol, test_wout.betapol, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.betator, test_wout.betator, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.betaxis, test_wout.betaxis, tolerance));
-
-  CHECK(IsCloseRelAbs(expected_wout.b0, test_wout.b0, tolerance));
-
-  CHECK(IsCloseRelAbs(expected_wout.rbtor0, test_wout.rbtor0, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.rbtor, test_wout.rbtor, tolerance));
-
-  CHECK(IsCloseRelAbs(expected_wout.IonLarmor, test_wout.IonLarmor, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.volavgB, test_wout.volavgB, tolerance));
-
-  CHECK(IsCloseRelAbs(expected_wout.ctor, test_wout.ctor, tolerance));
-
-  CHECK(IsCloseRelAbs(expected_wout.Aminor_p, test_wout.Aminor_p, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.Rmajor_p, test_wout.Rmajor_p, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.volume, test_wout.volume, tolerance));
-
-  CHECK(IsCloseRelAbs(expected_wout.fsqr, test_wout.fsqr, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.fsqz, test_wout.fsqz, tolerance));
-  CHECK(IsCloseRelAbs(expected_wout.fsql, test_wout.fsql, tolerance));
-
-  // -------------------
-  // one-dimensional array quantities
-
-  const int ns = static_cast<int>(expected_wout.iotaf.size());
-  for (int jF = 0; jF < ns; ++jF) {
-    CHECK(
-        IsCloseRelAbs(expected_wout.iotaf[jF], test_wout.iotaf[jF], tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.q_factor[jF], test_wout.q_factor[jF],
-                        tolerance));
-    CHECK(
-        IsCloseRelAbs(expected_wout.presf[jF], test_wout.presf[jF], tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.phi[jF], test_wout.phi[jF], tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.chi[jF], test_wout.chi[jF], tolerance));
-    CHECK(
-        IsCloseRelAbs(expected_wout.phipf[jF], test_wout.phipf[jF], tolerance));
-    CHECK(
-        IsCloseRelAbs(expected_wout.chipf[jF], test_wout.chipf[jF], tolerance));
-    CHECK(
-        IsCloseRelAbs(expected_wout.jcuru[jF], test_wout.jcuru[jF], tolerance))
-        << "jF = " << jF;
-    CHECK(
-        IsCloseRelAbs(expected_wout.jcurv[jF], test_wout.jcurv[jF], tolerance))
-        << "jF = " << jF;
-    CHECK(
-        IsCloseRelAbs(expected_wout.specw[jF], test_wout.specw[jF], tolerance));
-  }  // jF
-
-  for (int jF = 0; jF < ns; ++jF) {
-    CHECK(
-        IsCloseRelAbs(expected_wout.iotas[jF], test_wout.iotas[jF], tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.mass[jF], test_wout.mass[jF], tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.pres[jF], test_wout.pres[jF], tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.beta_vol[jF], test_wout.beta_vol[jF],
-                        tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.buco[jF], test_wout.buco[jF], tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.bvco[jF], test_wout.bvco[jF], tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.vp[jF], test_wout.vp[jF], tolerance));
-    CHECK(
-        IsCloseRelAbs(expected_wout.phips[jF], test_wout.phips[jF], tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.over_r[jF], test_wout.over_r[jF],
-                        tolerance));
-  }  // jF
-
-  for (int jF = 0; jF < ns; ++jF) {
-    CHECK(
-        IsCloseRelAbs(expected_wout.jdotb[jF], test_wout.jdotb[jF], tolerance));
-    CHECK(
-        IsCloseRelAbs(expected_wout.bdotb[jF], test_wout.bdotb[jF], tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.bdotgradv[jF], test_wout.bdotgradv[jF],
-                        tolerance));
-  }  // jF
-
-  for (int jF = 0; jF < ns; ++jF) {
-    CHECK(
-        IsCloseRelAbs(expected_wout.DMerc[jF], test_wout.DMerc[jF], tolerance))
-        << "jF = " << jF;
-    CHECK(IsCloseRelAbs(expected_wout.DShear[jF], test_wout.DShear[jF],
-                        tolerance))
-        << "jF = " << jF;
-    CHECK(
-        IsCloseRelAbs(expected_wout.DWell[jF], test_wout.DWell[jF], tolerance))
-        << "jF = " << jF;
-    CHECK(
-        IsCloseRelAbs(expected_wout.DCurr[jF], test_wout.DCurr[jF], tolerance))
-        << "jF = " << jF;
-    CHECK(
-        IsCloseRelAbs(expected_wout.DGeod[jF], test_wout.DGeod[jF], tolerance))
-        << "jF = " << jF;
-  }  // jF
-
-  for (int jF = 0; jF < ns; ++jF) {
-    CHECK(
-        IsCloseRelAbs(expected_wout.equif[jF], test_wout.equif[jF], tolerance))
-        << "jF = " << jF;
-  }
-
-  // -------------------
-  // mode numbers for Fourier coefficient arrays below
-
-  for (int mn = 0; mn < test_wout.mnmax; ++mn) {
-    CHECK_EQ(test_wout.xm[mn], expected_wout.xm[mn]);
-    CHECK_EQ(test_wout.xn[mn], expected_wout.xn[mn]);
-  }  // mn
-
-  for (int mn_nyq = 0; mn_nyq < test_wout.mnmax_nyq; ++mn_nyq) {
-    CHECK_EQ(test_wout.xm_nyq[mn_nyq], expected_wout.xm_nyq[mn_nyq]);
-    CHECK_EQ(test_wout.xn_nyq[mn_nyq], expected_wout.xn_nyq[mn_nyq]);
-  }  // mn_nyq
-
-  // -------------------
-  // stellarator-symmetric Fourier coefficients
-
-  for (int n = 0; n <= test_wout.ntor; ++n) {
-    CHECK(IsCloseRelAbs(expected_wout.raxis_cc[n], test_wout.raxis_cc[n],
-                        tolerance));
-    CHECK(IsCloseRelAbs(expected_wout.zaxis_cs[n], test_wout.zaxis_cs[n],
-                        tolerance));
-  }  // n
-
-  for (int jF = 0; jF < ns; ++jF) {
-    for (int mn = 0; mn < test_wout.mnmax; ++mn) {
-      CHECK(IsCloseRelAbs(expected_wout.rmnc(mn, jF), test_wout.rmnc(mn, jF),
-                          tolerance))
-          << "jF = " << jF << " mn = " << mn;
-      CHECK(IsCloseRelAbs(expected_wout.zmns(mn, jF), test_wout.zmns(mn, jF),
-                          tolerance))
-          << "jF = " << jF << " mn = " << mn;
-    }  // mn
-  }  // jF
-
-  for (int jF = 0; jF < ns; ++jF) {
-    for (int mn = 0; mn < test_wout.mnmax; ++mn) {
-      CHECK(IsCloseRelAbs(expected_wout.lmns(mn, jF), test_wout.lmns(mn, jF),
-                          tolerance))
-          << "jF = " << jF << " mn = " << mn;
-    }  // mn
-  }  // jF
-
-  for (int jF = 0; jF < ns; ++jF) {
-    for (int mn_nyq = 0; mn_nyq < test_wout.mnmax_nyq; ++mn_nyq) {
-      CHECK(IsCloseRelAbs(expected_wout.gmnc(mn_nyq, jF),
-                          test_wout.gmnc(mn_nyq, jF), tolerance))
-          << "jF = " << jF << " mn_nyq = " << mn_nyq;
-      CHECK(IsCloseRelAbs(expected_wout.bmnc(mn_nyq, jF),
-                          test_wout.bmnc(mn_nyq, jF), tolerance))
-          << "jF = " << jF << " mn_nyq = " << mn_nyq;
-      CHECK(IsCloseRelAbs(expected_wout.bsubumnc(mn_nyq, jF),
-                          test_wout.bsubumnc(mn_nyq, jF), tolerance))
-          << "jF = " << jF << " mn_nyq = " << mn_nyq;
-      CHECK(IsCloseRelAbs(expected_wout.bsubvmnc(mn_nyq, jF),
-                          test_wout.bsubvmnc(mn_nyq, jF), tolerance))
-          << "jF = " << jF << " mn_nyq = " << mn_nyq;
-      CHECK(IsCloseRelAbs(expected_wout.bsubsmns(mn_nyq, jF),
-                          test_wout.bsubsmns(mn_nyq, jF), tolerance))
-          << "jF = " << jF << " mn_nyq = " << mn_nyq;
-      CHECK(IsCloseRelAbs(expected_wout.bsupumnc(mn_nyq, jF),
-                          test_wout.bsupumnc(mn_nyq, jF), tolerance))
-          << "jF = " << jF << " mn_nyq = " << mn_nyq;
-      CHECK(IsCloseRelAbs(expected_wout.bsupvmnc(mn_nyq, jF),
-                          test_wout.bsupvmnc(mn_nyq, jF), tolerance))
-          << "jF = " << jF << " mn_nyq = " << mn_nyq;
-    }  // mn_nyq
-  }  // jF
-
-  // -------------------
-  // non-stellarator-symmetric Fourier coefficients
-
-  if (test_wout.lasym) {
-    for (int n = 0; n <= test_wout.ntor; ++n) {
-      CHECK(IsCloseRelAbs(expected_wout.raxis_cs[n], test_wout.raxis_cs[n],
-                          tolerance));
-      CHECK(IsCloseRelAbs(expected_wout.zaxis_cc[n], test_wout.zaxis_cc[n],
-                          tolerance));
-    }  // n
-  }
-}

@@ -10,6 +10,7 @@
 #include <span>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "vmecpp/common/flow_control/flow_control.h"
 #include "vmecpp/common/sizes/sizes.h"
 #include "vmecpp/common/util/util.h"
@@ -45,6 +46,9 @@ class HandoverStorage {
   void ResetSpectralWidthAccumulators();
   void RegisterSpectralWidthContribution(
       const SpectralWidthContribution& spectral_width_contribution);
+  // Destination of the cross-thread fold of the two sums.
+  double* SpectralWidthNumerator() { return &spectral_width_numerator_; }
+  double* SpectralWidthDenominator() { return &spectral_width_denominator_; }
   double VolumeAveragedSpectralWidth() const;
 
   void SetRadialExtent(const RadialExtent& radial_extent);
@@ -96,6 +100,10 @@ class HandoverStorage {
   Eigen::VectorXd rCon_LCFS;
   Eigen::VectorXd zCon_LCFS;
 
+  // One row per thread for SumOverThreads, wide enough for the widest sum of
+  // the radial team.
+  RowMatrixXd thread_reduce_slots;
+
   // Inter-thread handover storage: RowMatrixXd [num_threads, mnsize]
   // _i arrays: inside boundary, _o arrays: outside boundary
 
@@ -146,6 +154,15 @@ class HandoverStorage {
   // handover_cR/cZ: RowMatrixXd [num_basis, mnsize], handover_aR/aZ: flat
   // [mnsize]
 
+  // Radially tridiagonal m = 0 lambda preconditioner: half-grid
+  // <g_uu / sqrt g> [ns + 1] at s_{j-1/2}, one tridiagonal matrix [ns] and the
+  // forces [(ntor + 1) * num lambda m = 0 bases, ns].
+  Eigen::VectorXd lambda_b_half;
+  Eigen::VectorXd lambda_m0_a;
+  Eigen::VectorXd lambda_m0_d;
+  Eigen::VectorXd lambda_m0_b;
+  RowMatrixXd lambda_m0_c;
+
   RowMatrixXd handover_cR;      // [num_basis, mnsize]
   Eigen::VectorXd handover_aR;  // [mnsize]
   RowMatrixXd handover_cZ;
@@ -153,6 +170,11 @@ class HandoverStorage {
   // magnetic axis geometry for NESTOR
   Eigen::VectorXd rAxis;
   Eigen::VectorXd zAxis;
+
+  // Fourier cutoffs of the vacuum potential; the LCFS rows below are laid
+  // out as n * vacuum_mpol + m for NESTOR, which expands to these.
+  int vacuum_mpol;
+  int vacuum_ntor;
 
   // LCFS geometry for NESTOR
   Eigen::VectorXd rCC_LCFS;
@@ -164,8 +186,25 @@ class HandoverStorage {
   Eigen::VectorXd zCC_LCFS;
   Eigen::VectorXd zSS_LCFS;
 
+  // Size the LCFS rows for a vacuum potential expanded to (vacuum_mpol,
+  // vacuum_ntor); the constructor sizes them for the plasma's cutoffs.
+  void SetVacuumCutoffs(int vacuum_mpol, int vacuum_ntor);
+
   // [nZnT] vacuum magnetic pressure |B_vac^2|/2 at the plasma boundary
   Eigen::VectorXd vacuum_magnetic_pressure;
+
+  // [nZnT] total pressure of the plasma at the boundary at the moment the
+  // vacuum solution was first established, bsqsav(:,1) in Fortran VMEC.
+  // Fast-poloidal layout, like totalPressure.
+  Eigen::VectorXd initial_plasma_pressure_at_boundary;
+
+  // [nZnT] Nestor's vacuum magnetic pressure at that same moment,
+  // bsqsav(:,2). Fast-toroidal layout, like vacuum_magnetic_pressure.
+  Eigen::VectorXd initial_vacuum_pressure_at_boundary;
+
+  // [nZnT] total pressure extrapolated from inside onto the boundary,
+  // bsqsav(:,3). Fast-poloidal layout.
+  Eigen::VectorXd edge_total_pressure;
 
   // [nZnT] cylindrical B^R of Nestor's vacuum magnetic field
   Eigen::VectorXd vacuum_b_r;
@@ -175,6 +214,19 @@ class HandoverStorage {
 
   // [nZnT] cylindrical B^Z of Nestor's vacuum magnetic field
   Eigen::VectorXd vacuum_b_z;
+
+  // Fourier coefficients of Nestor's scalar magnetic potential; empty unless
+  // this is a free-boundary run. Reported as `potvac` in the wout file.
+  Eigen::VectorXd vacuum_potential;
+
+  // Whether the free-boundary vacuum solve requested an early exit at a
+  // debug checkpoint (VmecCheckpoint). Thread 0 of the radial team records the
+  // result of the cooperative vacuum solve here, which the whole team reads
+  // after a barrier. Always false during normal runs (checkpoint == NONE).
+  bool vacuum_reached_checkpoint = false;
+
+  // First error from the vacuum team; reset to OK before each solve.
+  absl::Status vacuum_status = absl::OkStatus();
 
  private:
   const Sizes& s_;

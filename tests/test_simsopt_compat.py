@@ -34,6 +34,21 @@ def input_file_path(request) -> Path:
 @pytest.fixture(scope="module")
 def vmec(input_file_path) -> simsopt_compat.Vmec:
     vmec = simsopt_compat.Vmec(input_file_path)
+    assert vmec.indata is not None
+    # VMEC 8.52 references: the diagonal lambda preconditioner.
+    vmec.indata.lambda_precondition_checkerboard_terms = -1.0
+    vmec.run()
+    return vmec
+
+
+@pytest.fixture(scope="module")
+def vmec_advanced_backup(input_file_path) -> simsopt_compat.Vmec:
+    vmec = simsopt_compat.Vmec(input_file_path)
+    assert vmec.indata is not None
+    # The reference restarts from the advanced state.
+    vmec.indata.backup_evaluated_state = False
+    # VMEC 8.52 references: the diagonal lambda preconditioner.
+    vmec.indata.lambda_precondition_checkerboard_terms = -1.0
     vmec.run()
     return vmec
 
@@ -66,26 +81,26 @@ def test_volume(vmec, reference_wout):
     np.testing.assert_allclose(volume, expected_volume, rtol=1e-11, atol=0.0)
 
 
-def test_iota_axis(vmec, reference_wout):
-    iota_axis = vmec.iota_axis()
+def test_iota_axis(vmec_advanced_backup, reference_wout):
+    iota_axis = vmec_advanced_backup.iota_axis()
     expected_iota_axis = reference_wout.variables["iotaf"][()][0]
     np.testing.assert_allclose(iota_axis, expected_iota_axis, rtol=1e-11, atol=1e-11)
 
 
-def test_iota_edge(vmec, reference_wout):
-    iota_edge = vmec.iota_edge()
+def test_iota_edge(vmec_advanced_backup, reference_wout):
+    iota_edge = vmec_advanced_backup.iota_edge()
     expected_iota_edge = reference_wout.variables["iotaf"][()][-1]
     np.testing.assert_allclose(iota_edge, expected_iota_edge, rtol=1e-11, atol=0.0)
 
 
-def test_mean_iota(vmec, reference_wout):
-    mean_iota = vmec.mean_iota()
+def test_mean_iota(vmec_advanced_backup, reference_wout):
+    mean_iota = vmec_advanced_backup.mean_iota()
     expected_mean_iota = np.mean(reference_wout.variables["iotas"][()][1:])
     np.testing.assert_allclose(mean_iota, expected_mean_iota, rtol=1e-11, atol=0.0)
 
 
-def test_mean_shear(vmec, reference_wout):
-    mean_shear = vmec.mean_shear()
+def test_mean_shear(vmec_advanced_backup, reference_wout):
+    mean_shear = vmec_advanced_backup.mean_shear()
     # Compute mean shear as in simsopt
     s_full_grid = np.linspace(0, 1, reference_wout.variables["ns"][()])
     ds = s_full_grid[1] - s_full_grid[0]
@@ -109,9 +124,8 @@ def test_mean_shear(vmec, reference_wout):
         ("bsupvmnc", "mnmax_nyq"),
         ("bsubsmns", "mnmax_nyq"),
         ("gmnc", "mnmax_nyq"),
-        # NOTE: VMEC++ does not implement these and they are not used anywhere
-        # ("currumnc", "mnmax_nyq"),
-        # ("currvmnc", "mnmax_nyq"),
+        ("currumnc", "mnmax_nyq"),
+        ("currvmnc", "mnmax_nyq"),
     ],
 )
 def test_wout_attributes_shape(vmec, attribute_name, mnmax_size_name):
@@ -304,6 +318,11 @@ def test_ensure_vmec2000_input_from_vmecpp_input():
         if varname[1:-1] == "axis_":
             # these are called differently in VMEC2000, e.g. raxis_c -> raxis_cc
             varname_vmec2000 = f"{varname[:-1]}c{varname[-1]}"
+        if not hasattr(vmec2000.indata, varname_vmec2000):
+            # vmecpp-only field (e.g. free_boundary_method) with no counterpart
+            # in the legacy VMEC2000 INDATA namelist; not part of the common
+            # subset under test.
+            continue
         vmec2000_var = getattr(vmec2000.indata, varname_vmec2000)
 
         if vmecpp_var is None:

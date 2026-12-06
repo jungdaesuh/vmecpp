@@ -8,11 +8,11 @@
 #include <span>
 #include <vector>
 
+#include "absl/status/statusor.h"
 #include "vmecpp/common/fourier_basis_fast_toroidal/fourier_basis_fast_toroidal.h"
 #include "vmecpp/common/sizes/sizes.h"
 #include "vmecpp/common/util/util.h"
 #include "vmecpp/free_boundary/external_magnetic_field/external_magnetic_field.h"
-#include "vmecpp/free_boundary/mgrid_provider/mgrid_provider.h"
 #include "vmecpp/free_boundary/tangential_partitioning/tangential_partitioning.h"
 
 namespace vmecpp {
@@ -22,7 +22,8 @@ class FreeBoundaryBase {
   virtual ~FreeBoundaryBase() = default;
 
   FreeBoundaryBase(const Sizes* s, const TangentialPartitioning* tp,
-                   const MGridProvider* mgrid, std::span<double> bSqVacShare,
+                   const MagneticFieldFunction* magnetic_field,
+                   std::span<double> bSqVacShare,
                    std::span<double> vacuum_b_r_share,
                    std::span<double> vacuum_b_phi_share,
                    std::span<double> vacuum_b_z_share)
@@ -30,13 +31,14 @@ class FreeBoundaryBase {
         fb_(&s_),
         tp_(*tp),
         sg_(s, &fb_, tp),
-        ef_(s, tp, &sg_, mgrid),
+        ef_(s, tp, &sg_, magnetic_field),
         bSqVacShare(bSqVacShare),
         vacuum_b_r_share_(vacuum_b_r_share),
         vacuum_b_phi_share_(vacuum_b_phi_share),
         vacuum_b_z_share_(vacuum_b_z_share) {}
 
-  virtual bool update(
+  // True at the debug checkpoint; error status if the vacuum solve failed.
+  virtual absl::StatusOr<bool> update(
       const std::span<const double> rCC, const std::span<const double> rSS,
       const std::span<const double> rSC, const std::span<const double> rCS,
       const std::span<const double> zSC, const std::span<const double> zCS,

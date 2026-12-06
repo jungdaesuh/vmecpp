@@ -122,7 +122,11 @@ void FourierCoeffs::setZero() {
 /** apply even/odd-m decomposition */
 void FourierCoeffs::decomposeInto(FourierCoeffs& m_x,
                                   const Eigen::VectorXd& scalxc) const {
-  // TODO(jons): understand correct limits in fixed-boundary vs. free-boundary
+  // The boundary row is decomposed on the thread that owns the LCFS. Nothing
+  // downstream reads the R and Z part of it: restricting jMaxRZ to nsMax_
+  // below, the alternative left in the comment, leaves the whole suite
+  // unchanged for fixed and free boundary alike. The one limit is kept so that
+  // R, Z and lambda share it.
   int jMaxIncludingBoundary = nsMax_;
   if (r_.nsMaxF1 == ns) {
     jMaxIncludingBoundary = ns;
@@ -173,8 +177,9 @@ void FourierCoeffs::decomposeInto(FourierCoeffs& m_x,
 }
 
 /** (un)do m=1 constraint to couple R_ss,Z_cs as well as R_sc,Z_cc */
-void FourierCoeffs::m1Constraint(double scalingFactor,
+void FourierCoeffs::m1Constraint(double scalingFactor, int sign_of_jacobian,
                                  std::optional<int> jMax) {
+  const double sigma = -sign_of_jacobian;
   int nsMaxToUse = nsMax_;
   if (jMax.has_value()) {
     nsMaxToUse = std::min(jMax.value(), nsMaxToUse);
@@ -186,15 +191,51 @@ void FourierCoeffs::m1Constraint(double scalingFactor,
       int idx_fc = ((jF - nsMin_) * s_.mpol + m) * (s_.ntor + 1) + n;
       if (s_.lthreed) {
         double old_rss = rss[idx_fc];
-        rss[idx_fc] = (old_rss + zcs[idx_fc]) * scalingFactor;
-        zcs[idx_fc] = (old_rss - zcs[idx_fc]) * scalingFactor;
+        rss[idx_fc] = (old_rss + sigma * zcs[idx_fc]) * scalingFactor;
+        zcs[idx_fc] = (sigma * old_rss - zcs[idx_fc]) * scalingFactor;
       }
       if (s_.lasym) {
         double old_rsc = rsc[idx_fc];
-        rsc[idx_fc] = (old_rsc + zcc[idx_fc]) * scalingFactor;
-        zcc[idx_fc] = (old_rsc - zcc[idx_fc]) * scalingFactor;
+        rsc[idx_fc] = (old_rsc + sigma * zcc[idx_fc]) * scalingFactor;
+        zcc[idx_fc] = (sigma * old_rsc - zcc[idx_fc]) * scalingFactor;
       }
     }  // n
+  }  // j
+}
+
+void FourierCoeffs::maskGeometryAbove(int mpolGeom, int ntorGeom) {
+  // Same surface range as decomposeInto (owned slab plus boundary).
+  int jMaxIncludingBoundary = nsMax_;
+  if (r_.nsMaxF1 == ns) {
+    jMaxIncludingBoundary = ns;
+  }
+
+  for (int jF = nsMin_; jF < jMaxIncludingBoundary; ++jF) {
+    for (int m = 0; m < s_.mpol; ++m) {
+      for (int n = 0; n < s_.ntor + 1; ++n) {
+        if (m < mpolGeom && n <= ntorGeom) {
+          continue;
+        }
+
+        int idx_fc = ((jF - nsMin_) * s_.mpol + m) * (s_.ntor + 1) + n;
+
+        rcc[idx_fc] = 0.0;
+        zsc[idx_fc] = 0.0;
+        if (s_.lthreed) {
+          rss[idx_fc] = 0.0;
+          zcs[idx_fc] = 0.0;
+        }
+        if (s_.lasym) {
+          rsc[idx_fc] = 0.0;
+          zcc[idx_fc] = 0.0;
+          if (s_.lthreed) {
+            rcs[idx_fc] = 0.0;
+            zss[idx_fc] = 0.0;
+          }
+        }
+        // lambda left untouched
+      }  // n
+    }  // m
   }  // j
 }
 
@@ -305,7 +346,7 @@ double FourierCoeffs::GetXcElement(int rzl, int idx_basis, int jF, int n,
   error_message << " m=" << m;
   LOG(FATAL) << error_message.str();
 
-  // should never reach this
+  __builtin_unreachable();
   return 0.0;
 }
 

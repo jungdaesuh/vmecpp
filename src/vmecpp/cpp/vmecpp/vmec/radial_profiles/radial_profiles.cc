@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <vector>
 
 #include "absl/log/log.h"
 #include "absl/strings/str_format.h"
@@ -18,6 +21,209 @@
 
 using vmecpp::vmec_algorithm_constants::kEvenParity;
 using vmecpp::vmec_algorithm_constants::kOddParity;
+
+namespace {
+// 10-point Gauss-Legendre nodes/weights on [0, 1], as used by Fortran VMEC's
+// pcurr to integrate an I-prime(s) profile into the enclosed current I(s).
+constexpr std::array<double, 10> kGaussLegendreNodes01 = {
+    0.01304673574141414, 0.06746831665550774, 0.1602952158504878,
+    0.2833023029353764,  0.4255628305091844,  0.5744371694908156,
+    0.7166976970646236,  0.8397047841495122,  0.9325316833444923,
+    0.9869532642585859};
+constexpr std::array<double, 10> kGaussLegendreWeights01 = {
+    0.03333567215434407, 0.0747256745752903, 0.1095431812579910,
+    0.1346333596549982,  0.1477621123573764, 0.1477621123573764,
+    0.1346333596549982,  0.1095431812579910, 0.0747256745752903,
+    0.03333567215434407};
+
+// Compile-time self-consistency check on the tabulated nodes/weights: the rule
+// must integrate a constant and a linear function over [0, 1] exactly.
+template <typename Integrand>
+constexpr double GaussLegendreIntegral01(Integrand integrand) {
+  double result = 0.0;
+  for (std::size_t i = 0; i < kGaussLegendreNodes01.size(); ++i) {
+    result += kGaussLegendreWeights01[i] * integrand(kGaussLegendreNodes01[i]);
+  }
+  return result;
+}
+static_assert(GaussLegendreIntegral01([](double) { return 2.0; }) == 2.0);
+static_assert(GaussLegendreIntegral01([](double x) { return x; }) == 0.5);
+
+// Coefficient access with Fortran-style zero-padding: profile coefficient
+// arrays are dimensioned (0:20) in Fortran VMEC and zero-filled beyond the
+// provided entries.
+double Coef(const Eigen::VectorXd& c, int i) {
+  return (i >= 0 && i < static_cast<int>(c.size())) ? c[i] : 0.0;
+}
+
+// Value at s = 1 of a sum_atan term (2/pi) * atan(b * s^p / (1 - s)^q), the
+// limit from below: sign(b) for q > 0, (2/pi) * atan(b) for q = 0 and zero for
+// q < 0.
+double SumAtanEdge(double b, double q) {
+  if (q > 0.0) {
+    if (b > 0.0) {
+      return 1.0;
+    }
+    return (b < 0.0) ? -1.0 : 0.0;
+  }
+  if (q < 0.0) {
+    return 0.0;
+  }
+  return 2.0 / M_PI * std::atan(b);
+}
+
+// Per-interval cubic coefficients of the Akima spline through (knots, values),
+// ported 1:1 from educational_VMEC spline_akima.f. The construction is shared
+// between the direct evaluation and the integrated variant. Fortran uses the
+// extended index range [-1, iv+2] (two phantom points at each end, with values
+// quadratically extrapolated); here cpp_index = fortran_index + 1.
+struct AkimaCoeffs {
+  int iv = 0;                      // number of active knots
+  std::vector<double> xloc;        // extended knots,           size iv + 4
+  std::vector<double> a, b, c, d;  // cubic coefficients per interval
+};
+
+AkimaCoeffs BuildAkimaCoeffs(const Eigen::VectorXd& xx,
+                             const Eigen::VectorXd& yy) {
+  const int iv = static_cast<int>(xx.size());
+  const int sz = iv + 4;
+  AkimaCoeffs r;
+  r.iv = iv;
+  r.xloc.assign(sz, 0.0);
+  r.a.assign(sz, 0.0);
+  r.b.assign(sz, 0.0);
+  r.c.assign(sz, 0.0);
+  r.d.assign(sz, 0.0);
+  std::vector<double> yloc(sz, 0.0), m(sz, 0.0), t(sz, 0.0), dm(sz, 0.0),
+      p(sz, 0.0), q(sz, 0.0);
+  // accessors using Fortran indexing (cpp = fortran + 1)
+  auto X = [&](int f) -> double& { return r.xloc[f + 1]; };
+  auto Y = [&](int f) -> double& { return yloc[f + 1]; };
+  auto M = [&](int f) -> double& { return m[f + 1]; };
+  auto DM = [&](int f) -> double& { return dm[f + 1]; };
+  auto P = [&](int f) -> double& { return p[f + 1]; };
+  auto Q = [&](int f) -> double& { return q[f + 1]; };
+  auto T = [&](int f) -> double& { return t[f + 1]; };
+  auto A = [&](int f) -> double& { return r.a[f + 1]; };
+  auto B = [&](int f) -> double& { return r.b[f + 1]; };
+  auto C = [&](int f) -> double& { return r.c[f + 1]; };
+  auto D = [&](int f) -> double& { return r.d[f + 1]; };
+
+  for (int i = 1; i <= iv; ++i) X(i) = xx[i - 1];
+  X(-1) = 2 * X(1) - X(3);
+  X(0) = X(1) + X(2) - X(3);
+  X(iv + 2) = 2 * X(iv) - X(iv - 2);
+  X(iv + 1) = X(iv) + X(iv - 1) - X(iv - 2);
+  for (int i = 1; i <= iv; ++i) Y(i) = yy[i - 1];
+
+  // interior linear slopes m(1..iv-1); the phantom yloc are still 0 here, which
+  // matches Fortran (those m entries are overwritten below).
+  for (int f = -1; f <= iv + 1; ++f)
+    M(f) = (Y(f + 1) - Y(f)) / (X(f + 1) - X(f));
+  // edge values by quadratic extrapolation
+  const double cl = (M(2) - M(1)) / (X(3) - X(1));
+  const double bl = M(1) - cl * (X(2) - X(1));
+  // The right edge mirrors the left: a quadratic fit through the three nearest
+  // nodes, with cr the right-edge curvature and br the right-edge slope.
+  // Fortran VMEC's spline_akima.f instead reuses the left curvature cl on the
+  // right-edge phantom points, which gives the right boundary the wrong
+  // curvature and makes the interpolant orientation-dependent. Using cr keeps
+  // the two ends consistent (verified by AkimaIsReflectionSymmetric).
+  const double cr = (M(iv - 1) - M(iv - 2)) / (X(iv) - X(iv - 2));
+  const double br = M(iv - 1) - cr * (X(iv - 1) - X(iv));
+  Y(0) = Y(1) + bl * (X(0) - X(1)) + cl * std::pow(X(0) - X(1), 2);
+  Y(-1) = Y(1) + bl * (X(-1) - X(1)) + cl * std::pow(X(-1) - X(1), 2);
+  Y(iv + 1) =
+      Y(iv) + br * (X(iv + 1) - X(iv)) + cr * std::pow(X(iv + 1) - X(iv), 2);
+  Y(iv + 2) =
+      Y(iv) + br * (X(iv + 2) - X(iv)) + cr * std::pow(X(iv + 2) - X(iv), 2);
+  // phantom slopes
+  M(-1) = (Y(0) - Y(-1)) / (X(0) - X(-1));
+  M(0) = (Y(1) - Y(0)) / (X(1) - X(0));
+  M(iv) = (Y(iv + 1) - Y(iv)) / (X(iv + 1) - X(iv));
+  M(iv + 1) = (Y(iv + 2) - Y(iv + 1)) / (X(iv + 2) - X(iv + 1));
+  // Akima weights for the slope estimates
+  for (int f = -1; f <= iv; ++f) DM(f) = std::abs(M(f + 1) - M(f));
+  for (int i = 1; i <= iv; ++i) {
+    const double denom = DM(i) + DM(i - 2);
+    if (denom != 0.0) {  // exclude division by zero (locally-linear regions)
+      P(i) = DM(i) / denom;
+      Q(i) = DM(i - 2) / denom;
+    }
+  }
+  for (int i = 1; i <= iv; ++i) {
+    T(i) = P(i) * M(i - 1) + Q(i) * M(i);
+    // both weights zero -> give the two slopes equal weight
+    if (P(i) + Q(i) < std::numeric_limits<double>::min())
+      T(i) = 0.5 * M(i - 1) + 0.5 * M(i);
+  }
+  for (int f = -1; f <= iv + 2; ++f) {
+    A(f) = Y(f);
+    B(f) = T(f);
+  }
+  for (int i = 1; i <= iv - 1; ++i) {
+    const double h = X(i + 1) - X(i);
+    C(i) = (3 * M(i) - T(i + 1) - 2 * T(i)) / h;
+    D(i) = (T(i + 1) + T(i) - 2 * M(i)) / (h * h);
+  }
+  return r;
+}
+
+// Second derivatives of the natural-form cubic spline through (xa, ya), with
+// the boundary first-derivatives fixed by a quadratic fit to the three nearest
+// points. Ported from educational_VMEC spline_cubic.f (Numerical Recipes
+// spline()/splint() recoded).
+Eigen::VectorXd BuildCubicSecondDerivatives(const Eigen::VectorXd& xa,
+                                            const Eigen::VectorXd& ya) {
+  const int n = static_cast<int>(xa.size());
+  double c =
+      ((ya[2] - ya[0]) / (xa[2] - xa[0]) - (ya[1] - ya[0]) / (xa[1] - xa[0])) /
+      (xa[2] - xa[1]);
+  const double yp1 = (ya[1] - ya[0]) / (xa[1] - xa[0]) - c * (xa[1] - xa[0]);
+  c = ((ya[n - 3] - ya[n - 1]) / (xa[n - 3] - xa[n - 1]) -
+       (ya[n - 2] - ya[n - 1]) / (xa[n - 2] - xa[n - 1])) /
+      (xa[n - 3] - xa[n - 2]);
+  const double ypn = (ya[n - 2] - ya[n - 1]) / (xa[n - 2] - xa[n - 1]) -
+                     c * (xa[n - 2] - xa[n - 1]);
+  Eigen::VectorXd y2 = Eigen::VectorXd::Zero(n);
+  Eigen::VectorXd u = Eigen::VectorXd::Zero(n);
+  y2[0] = -0.5;
+  u[0] = (3.0 / (xa[1] - xa[0])) * ((ya[1] - ya[0]) / (xa[1] - xa[0]) - yp1);
+  for (int i = 1; i <= n - 2; ++i) {
+    const double sig = (xa[i] - xa[i - 1]) / (xa[i + 1] - xa[i - 1]);
+    const double p = sig * y2[i - 1] + 2.0;
+    y2[i] = (sig - 1.0) / p;
+    u[i] = (6.0 *
+                ((ya[i + 1] - ya[i]) / (xa[i + 1] - xa[i]) -
+                 (ya[i] - ya[i - 1]) / (xa[i] - xa[i - 1])) /
+                (xa[i + 1] - xa[i - 1]) -
+            sig * u[i - 1]) /
+           p;
+  }
+  const double qn = 0.5;
+  const double un = (3.0 / (xa[n - 1] - xa[n - 2])) *
+                    (ypn - (ya[n - 1] - ya[n - 2]) / (xa[n - 1] - xa[n - 2]));
+  y2[n - 1] = (un - qn * u[n - 2]) / (qn * y2[n - 2] + 1.0);
+  for (int k = n - 2; k >= 0; --k) y2[k] = y2[k] * y2[k + 1] + u[k];
+  return y2;
+}
+
+// Index of the lower knot of the interval containing x (binary search), as in
+// the Numerical Recipes splint().
+int CubicLowerIndex(const Eigen::VectorXd& xa, double x) {
+  int klo = 0;
+  int khi = static_cast<int>(xa.size()) - 1;
+  while (khi - klo > 1) {
+    const int k = (khi + klo) / 2;
+    if (xa[k] > x) {
+      khi = k;
+    } else {
+      klo = k;
+    }
+  }
+  return klo;
+}
+}  // namespace
 
 namespace vmecpp {
 
@@ -42,8 +248,6 @@ RadialProfiles::RadialProfiles(const RadialPartitioning* r,
   piotaType = ProfileParameterization::INVALID_PARAM;
   pcurrType = ProfileParameterization::INVALID_PARAM;
 
-  setupProfileParameterizations();
-
   // half-grid
   phipH.resize(r_.nsMaxH - r_.nsMinH);
   chipH.resize(r_.nsMaxH - r_.nsMinH);
@@ -63,6 +267,7 @@ RadialProfiles::RadialProfiles(const RadialPartitioning* r,
 
   dVdsH.resize(r_.nsMaxH - r_.nsMinH);
   presH.resize(r_.nsMaxH - r_.nsMinH);
+  presH.setZero();  // read by the exact adjoint before the first update()
   bucoH.resize(r_.nsMaxH - r_.nsMinH);
   bvcoH.resize(r_.nsMaxH - r_.nsMinH);
 
@@ -95,121 +300,20 @@ void RadialProfiles::setupInputProfiles() {
   computeMagneticFluxes();
 }
 
-void RadialProfiles::setupProfileParameterizations() {
-  // clang-format off
-  //                       current | iota | pressure
-  //                       --------+------+---------
-  // INVALID_PARAM                 |      |
-  // POWER_SERIES          I-prime |   X  |     X
-  // POWER_SERIES_I        I       |      |
-  // GAUSS_TRUNC           I-prime |      |     X
-  // SUM_ATAN              I       |   X  |
-  // TWO_LORENTZ                   |      |     X
-  // TWO_POWER             I-prime |      |     X
-  // TWO_POWER_GS          I-prime |      |     X
-  // AKIMA_SPLINE                  |   X  |     X
-  // AKIMA_SPLINE_I        I       |      |
-  // AKIMA_SPLINE_IP       I-prime |      |
-  // CUBIC_SPLINE                  |   X  |     X
-  // CUBIC_SPLINE_I        I       |      |
-  // CUBIC_SPLINE_IP       I-prime |      |
-  // PEDESTAL              I       |      |     X
-  // RATIONAL              I       |   X  |     X
-  // LINE_SEGMENT                  |   X  |     X
-  // LINE_SEGMENT_I        I       |      |
-  // LINE_SEGMENT_IP       I-prime |      |
-  // NICE_QUADRATIC                |   X  |
-  // SUM_COSSQ_S           I-prime |      |
-  // SUM_COSSQ_SQRTS       I-prime |      |
-  // SUM_COSSQ_S_FREE      I-prime |      |
-  // clang-format on
-
-  ALL_PARAMS.reserve(NUM_PARAM);
-  ALL_PARAMS.emplace_back("---invalid---", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ false, /*allowedForIota*/ false,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("power_series", /*allowedForPres=*/true,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ true,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("power_series_i", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("gauss_trunc", /*allowedForPres=*/true,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("sum_atan", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ true,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("two_lorentz", /*allowedForPres=*/true,
-                          /*allowedForCurr*/ false, /*allowedForIota*/ false,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("two_power", /*allowedForPres=*/true,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("two_power_gs", /*allowedForPres=*/true,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("akima_spline", /*allowedForPres=*/true,
-                          /*allowedForCurr*/ false, /*allowedForIota*/ true,
-                          /*needsSplineData*/ true);
-  ALL_PARAMS.emplace_back("akima_spline_i", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ true);
-  ALL_PARAMS.emplace_back("akima_spline_ip", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ true);
-  ALL_PARAMS.emplace_back("cubic_spline", /*allowedForPres=*/true,
-                          /*allowedForCurr*/ false, /*allowedForIota*/ true,
-                          /*needsSplineData*/ true);
-  ALL_PARAMS.emplace_back("cubic_spline_i", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ true);
-  ALL_PARAMS.emplace_back("cubic_spline_ip", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ true);
-  ALL_PARAMS.emplace_back("pedestal", /*allowedForPres=*/true,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("rational", /*allowedForPres=*/true,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ true,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("line_segment", /*allowedForPres=*/true,
-                          /*allowedForCurr*/ false, /*allowedForIota*/ true,
-                          /*needsSplineData*/ true);
-  ALL_PARAMS.emplace_back("line_segment_i", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ true);
-  ALL_PARAMS.emplace_back("line_segment_ip", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ true);
-  ALL_PARAMS.emplace_back("nice_quadratic", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ false, /*allowedForIota*/ true,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("sum_cossq_s", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("sum_cossq_sqrts", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ false);
-  ALL_PARAMS.emplace_back("sum_cossq_s_free", /*allowedForPres=*/false,
-                          /*allowedForCurr*/ true, /*allowedForIota*/ false,
-                          /*needsSplineData*/ false);
-}
-
 ProfileParameterization RadialProfiles::findParameterization(
     const std::string& name, ProfileType intendedType) {
   for (int i = 0; i < NUM_PARAM; ++i) {
-    if (name == ALL_PARAMS[i].Name()) {
+    if (name == AllProfileParameterizations()[i].Name()) {
       bool isApplicable = false;
       switch (intendedType) {
         case ProfileType::PRESSURE:
-          isApplicable = ALL_PARAMS[i].IsAllowedFor().pres;
+          isApplicable = AllProfileParameterizations()[i].IsAllowedFor().pres;
           break;
         case ProfileType::CURRENT:
-          isApplicable = ALL_PARAMS[i].IsAllowedFor().curr;
+          isApplicable = AllProfileParameterizations()[i].IsAllowedFor().curr;
           break;
         case ProfileType::IOTA:
-          isApplicable = ALL_PARAMS[i].IsAllowedFor().iota;
+          isApplicable = AllProfileParameterizations()[i].IsAllowedFor().iota;
           break;
         default:
           std::cerr << absl::StrFormat("unknown profile: %s",
@@ -221,7 +325,7 @@ ProfileParameterization RadialProfiles::findParameterization(
       if (!isApplicable) {
         std::cerr << absl::StrFormat(
                          "profile name '%s' is not applicable for %s profile",
-                         ALL_PARAMS[i].Name(),
+                         AllProfileParameterizations()[i].Name(),
                          profileTypeToString(intendedType))
                   << '\n';
         return ProfileParameterization::INVALID_PARAM;
@@ -248,15 +352,18 @@ std::string RadialProfiles::profileTypeToString(ProfileType profileType) {
 
 /** Compute the maximum toroidal and poloidal magnetic fluxes. */
 void RadialProfiles::computeMagneticFluxes() {
-  maxToroidalFlux = signOfJacobian * id_.phiedge / (2.0 * M_PI);
+  // the bloating factor scales the enclosed toroidal flux
+  const double phiedge = id_.phiedge * id_.bloat;
+  maxToroidalFlux = signOfJacobian * phiedge / (2.0 * M_PI);
   double edgeToroidalFluxFromProfile = torflux(1.0);
   if (edgeToroidalFluxFromProfile != 0.0) {
     maxToroidalFlux /= edgeToroidalFluxFromProfile;
   }
 
-  // only required for lRFP == true (TODO) ...later...
-  // This assumes that the same scaling factor (=phiedge) is used for phi' and
-  // chi'.
+  // maxPoloidalFlux is set here and then never read: chips and chipf are built
+  // from maxToroidalFlux * polfluxDeriv, so nothing in the solver consumes it,
+  // and only the reference comparison of profil1d does. Scaling it from
+  // maxToroidalFlux assumes phiedge scales both phi' and chi'.
   maxPoloidalFlux = maxToroidalFlux;
   double edgePoloidalFluxFromProfile = polflux(1.0);
   if (edgePoloidalFluxFromProfile != 0.0) {
@@ -284,8 +391,13 @@ double RadialProfiles::torfluxDeriv(double x) {
  * @return
  */
 double RadialProfiles::torflux(double x) {
-  //  Analytic evaluation of the polynomial (0 at x=0)
-  //  using Horner's method
+  //  Analytic evaluation of the polynomial (0 at x=0) using Horner's method.
+  //  This is the exact integral of torfluxDeriv, which is what keeps the
+  //  normalization consistent: phipf is built from torfluxDeriv and
+  //  maxToroidalFlux divides by torflux(1), so the profile is scaled by the
+  //  value it actually integrates to and the enclosed flux at the edge comes
+  //  out at signOfJacobian * phiedge / 2 pi for any aphi. Approximating this
+  //  integral by a quadrature would divide by something else and miss it.
   double torflux = 0.0;
   for (int i = static_cast<int>(id_.aphi.size()) - 1; i >= 0; i--) {
     torflux = x * torflux + id_.aphi[i];
@@ -368,6 +480,29 @@ double RadialProfiles::evalCurrProfile(double x) {
   return p;
 }
 
+absl::Status RadialProfiles::CheckCurrentProfileEnclosesEdgeCurrent() {
+  if (id_.ncurr != 1) {
+    return absl::OkStatus();
+  }
+  const double edge_current = std::abs(evalCurrProfile(1.0));
+  double largest_current = edge_current;
+  static constexpr int kSamples = 100;
+  for (int i = 1; i < kSamples; ++i) {
+    largest_current =
+        std::max(largest_current,
+                 std::abs(evalCurrProfile(static_cast<double>(i) / kSamples)));
+  }
+  if (largest_current > 0.0 && edge_current <= 1.0e-10 * largest_current) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "the current profile '%s' encloses no net current at the boundary "
+        "(I(1) = %.3e against max |I| = %.3e), so it cannot be scaled to "
+        "curtor; give a profile with I(1) != 0 or prescribe iota with ncurr = "
+        "0",
+        id_.pcurr_type, edge_current, largest_current));
+  }
+  return absl::OkStatus();
+}
+
 double RadialProfiles::evalProfileFunction(const ProfileParameterization& param,
                                            const Eigen::VectorXd& coeffs,
                                            const Eigen::VectorXd& splineKnots,
@@ -379,7 +514,7 @@ double RadialProfiles::evalProfileFunction(const ProfileParameterization& param,
     case ProfileParameterization::POWER_SERIES_I:
       return evalPowerSeriesI(coeffs, normX);
     case ProfileParameterization::GAUSS_TRUNC:
-      return evalGaussTrunc(coeffs, normX);
+      return evalGaussTrunc(coeffs, normX, shouldIntegrate);
     case ProfileParameterization::SUM_ATAN:
       return evalSumAtan(coeffs, normX);
     case ProfileParameterization::TWO_LORENTZ:
@@ -387,7 +522,7 @@ double RadialProfiles::evalProfileFunction(const ProfileParameterization& param,
     case ProfileParameterization::TWO_POWER:
       return evalTwoPower(coeffs, normX, shouldIntegrate);
     case ProfileParameterization::TWO_POWER_GS:
-      return evalTwoPowerGs(coeffs, normX);
+      return evalTwoPowerGs(coeffs, normX, shouldIntegrate);
     case ProfileParameterization::AKIMA_SPLINE:
     case ProfileParameterization::AKIMA_SPLINE_I:
       return evalAkima(splineKnots, splineValues, normX);
@@ -399,7 +534,7 @@ double RadialProfiles::evalProfileFunction(const ProfileParameterization& param,
     case ProfileParameterization::CUBIC_SPLINE_IP:
       return evalCubicIntegrated(splineKnots, splineValues, normX);
     case ProfileParameterization::PEDESTAL:
-      return evalPedestal(coeffs, normX);
+      return evalPedestal(coeffs, normX, shouldIntegrate);
     case ProfileParameterization::RATIONAL:
       return evalRational(coeffs, normX);
     case ProfileParameterization::LINE_SEGMENT:
@@ -410,13 +545,17 @@ double RadialProfiles::evalProfileFunction(const ProfileParameterization& param,
     case ProfileParameterization::NICE_QUADRATIC:
       return evalNiceQuadratic(coeffs, normX);
     case ProfileParameterization::SUM_COSSQ_S:
+      return evalSumCossqS(coeffs, normX);
     case ProfileParameterization::SUM_COSSQ_SQRTS:
+      return evalSumCossqSqrts(coeffs, normX);
     case ProfileParameterization::SUM_COSSQ_S_FREE:
+      return evalSumCossqSFree(coeffs, normX);
     default:
-      std::cerr << absl::StrFormat(
-                       "profile parameterization '%s' not implemented yet",
-                       ALL_PARAMS[static_cast<int>(param)].Name())
-                << '\n';
+      std::cerr
+          << absl::StrFormat(
+                 "profile parameterization '%s' not implemented yet",
+                 AllProfileParameterizations()[static_cast<int>(param)].Name())
+          << '\n';
   }
 
   return 0.0;
@@ -450,14 +589,37 @@ double RadialProfiles::evalPowerSeriesI(const Eigen::VectorXd& coeffs,
   return ret;
 }
 
-double RadialProfiles::evalGaussTrunc(const Eigen::VectorXd& coeffs, double x) {
-  // TODO(jons): implement `gauss_trunc`
-  (void)coeffs;
-  (void)x;
-  return 0.0;
+double RadialProfiles::evalGaussTrunc(const Eigen::VectorXd& coeffs, double x,
+                                      bool shouldIntegrate) {
+  // Truncated Gaussian. Ported from Fortran VMEC pmass/pcurr 'gauss_trunc'.
+  if (coeffs.size() < 2) {
+    LOG(WARNING)
+        << "too few coefficients for 'gauss_trunc' profile; need 2, got "
+        << coeffs.size() << "\n";
+    return 0.0;
+  }
+  const double a0 = coeffs[0];
+  const double a1 = coeffs[1];
+  const double edge = std::exp(-std::pow(1.0 / a1, 2));
+  if (!shouldIntegrate) {
+    // pressure: p(s) = a0/(1 - exp(-(1/a1)^2)) * (exp(-(s/a1)^2) - edge),
+    // normalized so that p(0) = a0.
+    return (a0 / (1.0 - edge)) * (std::exp(-std::pow(x / a1, 2)) - edge);
+  }
+  // current: I(s) = integral_0^x of I-prime(s') = a0*(exp(-(s'/a1)^2) - edge),
+  // evaluated by 10-point Gauss-Legendre quadrature.
+  double integral = 0.0;
+  for (int i = 0; i < 10; ++i) {
+    const double xp = x * kGaussLegendreNodes01[i];
+    integral += kGaussLegendreWeights01[i] * a0 *
+                (std::exp(-std::pow(xp / a1, 2)) - edge);
+  }
+  return integral * x;
 }
 
 double RadialProfiles::evalSumAtan(const Eigen::VectorXd& coeffs, double x) {
+  // c0 + (2/pi) * sum_i c_i * atan(c_{i+1} * x^c_{i+2} / (1 - x)^c_{i+3}) for
+  // i = 1, 5, 9, 13, 17; at x = 1 each term takes its limit from below.
   double ret = 0.0;
 
   if (coeffs.size() > 0) {
@@ -465,42 +627,19 @@ double RadialProfiles::evalSumAtan(const Eigen::VectorXd& coeffs, double x) {
   }
 
   if (x >= 1.0) {
-    if (coeffs.size() >= 2) {
-      ret += coeffs[1];
-    }
-    if (coeffs.size() >= 6) {
-      ret += coeffs[5];
-    }
-    if (coeffs.size() >= 10) {
-      ret += coeffs[9];
-    }
-    if (coeffs.size() >= 14) {
-      ret += coeffs[13];
-    }
-    if (coeffs.size() >= 18) {
-      ret += coeffs[17];
+    for (int i = 1; i <= 17; i += 4) {
+      ret += Coef(coeffs, i) *
+             SumAtanEdge(Coef(coeffs, i + 1), Coef(coeffs, i + 3));
     }
   } else {
-    if (coeffs.size() >= 5) {
-      ret += coeffs[1] * std::atan(coeffs[2] * std::pow(x, coeffs[3]) /
-                                   std::pow(1 - x, coeffs[4]));
+    double atan_sum = 0.0;
+    for (int i = 1; i <= 17; i += 4) {
+      atan_sum +=
+          Coef(coeffs, i) *
+          std::atan(Coef(coeffs, i + 1) * std::pow(x, Coef(coeffs, i + 2)) /
+                    std::pow(1 - x, Coef(coeffs, i + 3)));
     }
-    if (coeffs.size() >= 9) {
-      ret += coeffs[5] * std::atan(coeffs[6] * std::pow(x, coeffs[7]) /
-                                   std::pow(1 - x, coeffs[8]));
-    }
-    if (coeffs.size() >= 13) {
-      ret += coeffs[9] * std::atan(coeffs[10] * std::pow(x, coeffs[11]) /
-                                   std::pow(1 - x, coeffs[12]));
-    }
-    if (coeffs.size() >= 17) {
-      ret += coeffs[13] * std::atan(coeffs[14] * std::pow(x, coeffs[15]) /
-                                    std::pow(1 - x, coeffs[16]));
-    }
-    if (coeffs.size() >= 21) {
-      ret += coeffs[17] * std::atan(coeffs[18] * std::pow(x, coeffs[19]) /
-                                    std::pow(1 - x, coeffs[20]));
-    }
+    ret += 2.0 / M_PI * atan_sum;
   }
 
   return ret;
@@ -541,15 +680,13 @@ double RadialProfiles::evalTwoLorentz(const Eigen::VectorXd& coeffs, double x) {
 
 double RadialProfiles::evalTwoPower(const Eigen::VectorXd& coeffs, double x,
                                     bool shouldIntegrate) {
-  if (coeffs.size() < 3) {
-    LOG(WARNING) << "too few coefficients for 'two_power' profile; need 3, got "
-                 << coeffs.size() << "\n";
-    return 0.0;
-  }
+  const double c0 = Coef(coeffs, 0);
+  const double c1 = Coef(coeffs, 1);
+  const double c2 = Coef(coeffs, 2);
   double ret = 0.0;
   if (!shouldIntegrate) {
     // p(s) = am(0) * [1 - s**am(1)]**am(2)
-    ret = coeffs[0] * std::pow(1.0 - std::pow(x, coeffs[1]), coeffs[2]);
+    ret = c0 * std::pow(1.0 - std::pow(x, c1), c2);
   } else {
     // regular 10-pt Gauss-Legendre quadrature from pcurr() in Fortran VMEC
     int ngl = 10;
@@ -567,78 +704,269 @@ double RadialProfiles::evalTwoPower(const Eigen::VectorXd& coeffs, double x,
     ret = 0.0;
     for (int i = 0; i < ngl; ++i) {
       const double xp = x * glx[i];
-      ret += glw[i] * coeffs[0] *
-             std::pow(1.0 - std::pow(xp, coeffs[1]), coeffs[2]);
+      ret += glw[i] * c0 * std::pow(1.0 - std::pow(xp, c1), c2);
     }
     ret *= x;
   }
   return ret;
 }
 
-double RadialProfiles::evalTwoPowerGs(const Eigen::VectorXd& coeffs, double x) {
-  // TODO(jons): implement `two_power_gs`
-  (void)coeffs;
-  (void)x;
-  return 0.0;
+double RadialProfiles::evalTwoPowerGs(const Eigen::VectorXd& coeffs, double x,
+                                      bool shouldIntegrate) {
+  // two_power with Gaussian peaks:
+  //   two_power(s) * (1 + sum_{i=3,6,...,18} c(i)*exp(-((s -
+  //   c(i+1))/c(i+2))^2))
+  // with two_power(s) = c0 * (1 - s^c1)^c2. Ported from Fortran VMEC
+  // functions.f (two_power_gs) and pmass/pcurr 'two_power_gs'.
+  auto raw = [&coeffs](double s) {
+    const double two_power =
+        Coef(coeffs, 0) *
+        std::pow(1.0 - std::pow(s, Coef(coeffs, 1)), Coef(coeffs, 2));
+    double gaussian = 1.0;
+    for (int i = 3; i <= 18; i += 3) {
+      const double amplitude = Coef(coeffs, i);
+      if (amplitude != 0.0) {
+        gaussian += amplitude *
+                    std::exp(-std::pow(
+                        (s - Coef(coeffs, i + 1)) / Coef(coeffs, i + 2), 2));
+      }
+    }
+    return two_power * gaussian;
+  };
+  if (!shouldIntegrate) {
+    return raw(x);
+  }
+  // current: integrate I-prime via 10-point Gauss-Legendre quadrature.
+  double integral = 0.0;
+  for (int i = 0; i < 10; ++i) {
+    integral += kGaussLegendreWeights01[i] * raw(x * kGaussLegendreNodes01[i]);
+  }
+  return integral * x;
 }
 
 double RadialProfiles::evalAkima(const Eigen::VectorXd& splineKnots,
                                  const Eigen::VectorXd& splineValues,
                                  double x) {
-  // TODO(jons): implement `akima_spline`
-  (void)splineKnots;
-  (void)splineValues;
-  (void)x;
+  // Akima spline interpolation. Ported from Fortran VMEC spline_akima.f.
+  const int n = static_cast<int>(splineKnots.size());
+  if (n < 4 || n != static_cast<int>(splineValues.size())) {
+    LOG(WARNING)
+        << "'akima_spline' profile needs at least 4 spline points; got " << n
+        << " knots and " << splineValues.size() << " values\n";
+    return 0.0;
+  }
+  const AkimaCoeffs coeffs = BuildAkimaCoeffs(splineKnots, splineValues);
+  const int iv = coeffs.iv;
+  auto X = [&](int f) { return coeffs.xloc[f + 1]; };
+  // Outside the knot range Fortran returns 0 (and raises an error flag).
+  if (x < X(1) || x > X(iv)) {
+    return 0.0;
+  }
+  if (x == X(iv)) {
+    return splineValues[iv - 1];
+  }
+  for (int i = 1; i <= iv - 1; ++i) {
+    if (x >= X(i) && x < X(i + 1)) {
+      const double dx = x - X(i);
+      return coeffs.a[i + 1] +
+             dx * (coeffs.b[i + 1] +
+                   dx * (coeffs.c[i + 1] + coeffs.d[i + 1] * dx));
+    }
+  }
   return 0.0;
 }
 
 double RadialProfiles::evalAkimaIntegrated(const Eigen::VectorXd& splineKnots,
                                            const Eigen::VectorXd& splineValues,
                                            double x) {
-  // TODO(jons): implement `akima_spline_i`
-  (void)splineKnots;
-  (void)splineValues;
-  (void)x;
-  return 0.0;
+  // Integral from the first knot to x of the Akima spline (enclosed current
+  // from an I-prime profile). Ported from Fortran VMEC spline_akima_int.f.
+  const int n = static_cast<int>(splineKnots.size());
+  if (n < 4 || n != static_cast<int>(splineValues.size())) {
+    LOG(WARNING)
+        << "'akima_spline_ip' profile needs at least 4 spline points; got " << n
+        << " knots and " << splineValues.size() << " values\n";
+    return 0.0;
+  }
+  const AkimaCoeffs coeffs = BuildAkimaCoeffs(splineKnots, splineValues);
+  const int iv = coeffs.iv;
+  auto X = [&](int f) { return coeffs.xloc[f + 1]; };
+  constexpr double kThird = 1.0 / 3.0;
+  // integral over each complete interval [X(i), X(i+1)], i = 1 .. iv-1
+  std::vector<double> interval_integral(iv, 0.0);
+  for (int i = 1; i <= iv - 1; ++i) {
+    const double dx = X(i + 1) - X(i);
+    interval_integral[i] = coeffs.a[i + 1] * dx +
+                           0.5 * coeffs.b[i + 1] * dx * dx +
+                           kThird * coeffs.c[i + 1] * dx * dx * dx +
+                           0.25 * coeffs.d[i + 1] * dx * dx * dx * dx;
+  }
+  if (x >= X(iv)) {
+    double y = 0.0;
+    for (int i = 1; i <= iv - 1; ++i) y += interval_integral[i];
+    return y;
+  }
+  if (x <= X(1)) {
+    return 0.0;
+  }
+  double y = 0.0;
+  for (int i = 1; i <= iv - 1; ++i) {
+    if (x >= X(i + 1)) {
+      y += interval_integral[i];
+    } else {
+      const double dx = x - X(i);
+      y += dx * (coeffs.a[i + 1] + dx * (0.5 * coeffs.b[i + 1] +
+                                         dx * (kThird * coeffs.c[i + 1] +
+                                               0.25 * coeffs.d[i + 1] * dx)));
+      return y;
+    }
+  }
+  return y;
 }
 
 double RadialProfiles::evalCubic(const Eigen::VectorXd& splineKnots,
                                  const Eigen::VectorXd& splineValues,
                                  double x) {
-  // TODO(jons): implement `cubic_spline`
-  (void)splineKnots;
-  (void)splineValues;
-  (void)x;
-  return 0.0;
+  // Cubic spline interpolation (Numerical Recipes spline/splint, boundary
+  // derivatives by quadratic fit). Ported from Fortran VMEC spline_cubic.f.
+  const int n = static_cast<int>(splineKnots.size());
+  if (n < 4 || n != static_cast<int>(splineValues.size())) {
+    LOG(WARNING)
+        << "'cubic_spline' profile needs at least 4 spline points; got " << n
+        << " knots and " << splineValues.size() << " values\n";
+    return 0.0;
+  }
+  if (x < splineKnots[0] || x > splineKnots[n - 1]) {
+    return 0.0;
+  }
+  const Eigen::VectorXd y2 =
+      BuildCubicSecondDerivatives(splineKnots, splineValues);
+  const int klo = CubicLowerIndex(splineKnots, x);
+  const int khi = klo + 1;
+  const double h = splineKnots[khi] - splineKnots[klo];
+  const double a = (splineKnots[khi] - x) / h;
+  const double b = (x - splineKnots[klo]) / h;
+  return a * splineValues[klo] + b * splineValues[khi] +
+         ((a * a * a - a) * y2[klo] + (b * b * b - b) * y2[khi]) * (h * h) /
+             6.0;
 }
 
 double RadialProfiles::evalCubicIntegrated(const Eigen::VectorXd& splineKnots,
                                            const Eigen::VectorXd& splineValues,
                                            double x) {
-  // TODO(jons): implement `cubic_spline_i`
-  (void)splineKnots;
-  (void)splineValues;
-  (void)x;
-
-  return 0.0;
+  // Integral from the first knot to x of the cubic spline (enclosed current
+  // from an I-prime profile). Ported from Fortran VMEC spline_cubic_int.f.
+  const int n = static_cast<int>(splineKnots.size());
+  if (n < 4 || n != static_cast<int>(splineValues.size())) {
+    LOG(WARNING)
+        << "'cubic_spline_ip' profile needs at least 4 spline points; got " << n
+        << " knots and " << splineValues.size() << " values\n";
+    return 0.0;
+  }
+  if (x < splineKnots[0] || x > splineKnots[n - 1]) {
+    return 0.0;
+  }
+  const Eigen::VectorXd y2 =
+      BuildCubicSecondDerivatives(splineKnots, splineValues);
+  const int klo = CubicLowerIndex(splineKnots, x);
+  const int khi = klo + 1;
+  // integral over the complete intervals before the one containing x
+  double prefix = 0.0;
+  for (int i = 0; i < klo; ++i) {
+    const double dxa = splineKnots[i + 1] - splineKnots[i];
+    prefix += 0.5 * dxa * (splineValues[i + 1] + splineValues[i]) -
+              (dxa * dxa * dxa) * (y2[i + 1] + y2[i]) / 24.0;
+  }
+  const double h = splineKnots[khi] - splineKnots[klo];
+  const double dx = x - splineKnots[klo];
+  const double dya = splineValues[khi] - splineValues[klo];
+  const double dy2a = y2[khi] - y2[klo];
+  const double y = splineValues[klo] * dx + 0.5 * dya * dx * dx / h +
+                   y2[klo] * dx * dx * (2 * dx - 3 * h) / 12.0 +
+                   dy2a * dx * dx * (dx * dx - 2 * h * h) / (h * 24.0);
+  return y + prefix;
 }
 
-double RadialProfiles::evalPedestal(const Eigen::VectorXd& coeffs, double x) {
-  // TODO(jons): implement `pedestal`
-  (void)coeffs;
-  (void)x;
-  return 0.0;
+double RadialProfiles::evalPedestal(const Eigen::VectorXd& coeffs, double x,
+                                    bool shouldIntegrate) {
+  // Pedestal profile. Ported from Fortran VMEC pcurr/pmass 'pedestal'. The
+  // enclosed-current and pressure variants use different coefficient layouts,
+  // selected here by shouldIntegrate (true for the current profile). Neither
+  // form is numerically integrated: the current variant's polynomial backbone
+  // already represents I(s).
+  if (shouldIntegrate) {
+    // current: polynomial backbone c(0..7) (in already-enclosed-current form)
+    // plus three tanh pedestal terms.
+    double value = 0.0;
+    for (int i = 7; i >= 0; --i) {
+      value = x * value + Coef(coeffs, i) / (i + 1.0);
+    }
+    value *= x;
+
+    double width = Coef(coeffs, 11);
+    double amplitude = Coef(coeffs, 8);
+    double normalization;
+    if (width <= 0.0) {
+      // disable the first pedestal term
+      amplitude = 0.0;
+      normalization = 0.0;
+      width = 1.0e30;
+    } else {
+      normalization = 1.0 / (std::tanh(2.0 * Coef(coeffs, 10) / width) -
+                             std::tanh(2.0 * (Coef(coeffs, 10) - 1) / width));
+    }
+    const double width1 = std::max(Coef(coeffs, 16), 0.01);
+    const double width2 = std::max(Coef(coeffs, 20), 0.01);
+    const double g1 = (x - Coef(coeffs, 15)) / width1;
+    const double g3 = (-Coef(coeffs, 15)) / width1;
+    const double g2 = (x - Coef(coeffs, 19)) / width2;
+    const double g4 = (-Coef(coeffs, 19)) / width2;
+    value += normalization * amplitude *
+                 (std::tanh(2.0 * Coef(coeffs, 10) / width) -
+                  std::tanh(2.0 * (Coef(coeffs, 10) - std::sqrt(x)) / width)) +
+             Coef(coeffs, 13) * (std::tanh(g1) - std::tanh(g3)) +
+             Coef(coeffs, 17) * (std::tanh(g2) - std::tanh(g4));
+    return value;
+  }
+  // pressure: polynomial backbone c(0..15) plus one tanh pedestal term.
+  double value = 0.0;
+  for (int i = 15; i >= 0; --i) {
+    value = x * value + Coef(coeffs, i);
+  }
+
+  double width = Coef(coeffs, 19);
+  double normalization;
+  if (width <= 0.0) {
+    normalization = 0.0;
+    width = 1.0e30;
+  } else {
+    normalization = 1.0 / (std::tanh(2.0 * Coef(coeffs, 18) / width) -
+                           std::tanh(2.0 * (Coef(coeffs, 18) - 1) / width));
+  }
+  value += normalization * Coef(coeffs, 17) *
+           (std::tanh(2.0 * (Coef(coeffs, 18) - std::sqrt(x)) / width) -
+            std::tanh(2.0 * (Coef(coeffs, 18) - 1.0) / width));
+  return value;
 }
 
 double RadialProfiles::evalRational(const Eigen::VectorXd& coeffs, double x) {
-  // TODO(jons): implement `rational`
-  (void)coeffs;
-  (void)x;
-  return 0.0;
+  // Ratio of polynomials: numerator coefficients c(0..9), denominator
+  // coefficients c(10..). Ported from Fortran VMEC pcurr/piota/pmass
+  // 'rational'.
+  double numerator = 0.0;
+  for (int i = 9; i >= 0; --i) {
+    numerator = x * numerator + Coef(coeffs, i);
+  }
+  double denominator = 0.0;
+  for (int i = static_cast<int>(coeffs.size()) - 1; i >= 10; --i) {
+    denominator = x * denominator + Coef(coeffs, i);
+  }
+  return (denominator != 0.0) ? numerator / denominator
+                              : std::numeric_limits<double>::max();
 }
 
-// Linear interpolation between closest points and associated knots.
-// Clamp the profile if x is outside the range of knots.
+// Linear interpolation between the two knots that bracket x, continued along
+// the first or last segment for an x outside the knots.
 double RadialProfiles::evalLineSegment(const Eigen::VectorXd& splineKnots,
                                        const Eigen::VectorXd& splineValues,
                                        double x) {
@@ -646,24 +974,25 @@ double RadialProfiles::evalLineSegment(const Eigen::VectorXd& splineKnots,
   if (n < 2 || n != static_cast<int>(splineValues.size())) {
     return 0.0;
   }
-  auto it = std::lower_bound(splineKnots.begin(), splineKnots.end(), x);
-  if (it >= (splineKnots.end() - 1)) {
-    // x is out of bounds (or x1 = it+1 would be out of bounds)
-    return splineValues[n - 1];
+  int ilow = 0;
+  if (x >= splineKnots[n - 1]) {
+    ilow = n - 2;
+  } else if (x > splineKnots[0]) {
+    // the first knot strictly above x, so the interval below it encloses x and
+    // has positive length
+    const auto upper =
+        std::upper_bound(splineKnots.begin(), splineKnots.end(), x);
+    ilow = static_cast<int>(std::distance(splineKnots.begin(), upper)) - 1;
   }
-  if (it == splineKnots.begin()) {
-    // x is below the first knot
-    return splineValues[0];
-  }
-  const double x0 = *it;
-  const double x1 = *(it + 1);
-  int ilow = static_cast<int>(std::distance(splineKnots.begin(), it));
+  const double x0 = splineKnots[ilow];
+  const double x1 = splineKnots[ilow + 1];
   const double y0 = splineValues[ilow];
   const double y1 = splineValues[ilow + 1];
   const double t = (x - x0) / (x1 - x0);
   return (1.0 - t) * y0 + t * y1;
 }
 
+// Integral of evalLineSegment from 0 to x.
 double RadialProfiles::evalLineSegmentIntegrated(
     const Eigen::VectorXd& splineKnots, const Eigen::VectorXd& splineValues,
     double x) {
@@ -672,48 +1001,124 @@ double RadialProfiles::evalLineSegmentIntegrated(
     return 0.0;
   }
 
-  auto integrate_segment = [](double x0, double x1, double y0, double y1) {
-    const double m = (y1 - y0) / (x1 - x0);
-    const double b = y0 - m * x0;
-    return m * 0.5 * (x1 * x1 - x0 * x0) + b * (x1 - x0);
+  const auto value_at = [this, &splineKnots, &splineValues](double xi) {
+    return evalLineSegment(splineKnots, splineValues, xi);
   };
 
-  double xi = x;
+  // The interpolant is linear between consecutive knots and along the
+  // continued end segments outside them, so the trapezoidal rule is exact on
+  // every piece the knots inside (0, x) cut the interval into.
   double result = 0.0;
-
-  if (xi <= splineKnots[0]) {
-    result += integrate_segment(0.0, xi, splineValues[0],
-                                evalLineSegment(splineKnots, splineValues, xi));
-    return result;
+  double lower = 0.0;
+  for (int i = 0; i < n && splineKnots[i] < x; ++i) {
+    if (splineKnots[i] <= lower) {
+      continue;
+    }
+    const double upper = splineKnots[i];
+    result += 0.5 * (upper - lower) * (value_at(lower) + value_at(upper));
+    lower = upper;
   }
-
-  int idx = 0;
-  while (idx < n - 1 && xi > splineKnots[idx + 1]) {
-    result += integrate_segment(splineKnots[idx], splineKnots[idx + 1],
-                                splineValues[idx], splineValues[idx + 1]);
-    ++idx;
-  }
-
-  const double x0 = splineKnots[idx];
-  const double x1 = std::min(xi, splineKnots[idx + 1]);
-  const double y0 = splineValues[idx];
-  const double y1 = splineValues[idx + 1];
-  result += integrate_segment(x0, x1, y0, y1);
-
-  if (xi > splineKnots[n - 1]) {
-    result += integrate_segment(splineKnots[n - 1], xi, splineValues[n - 1],
-                                evalLineSegment(splineKnots, splineValues, xi));
-  }
+  result += 0.5 * (x - lower) * (value_at(lower) + value_at(x));
 
   return result;
 }
 
 double RadialProfiles::evalNiceQuadratic(const Eigen::VectorXd& coeffs,
                                          double x) {
-  // TODO(jons): implement `nice_quadratic`
-  (void)coeffs;
-  (void)x;
-  return 0.0;
+  // iota(s) = a0*(1 - s) + a1*s + 4*a2*s*(1 - s): a0 and a1 are the values at
+  // s = 0 and s = 1, a2 is the shift of iota(1/2) from the straight line.
+  // Ported from Fortran VMEC piota 'nice_quadratic'.
+  return Coef(coeffs, 0) * (1.0 - x) + Coef(coeffs, 1) * x +
+         4.0 * Coef(coeffs, 2) * x * (1.0 - x);
+}
+
+namespace {
+// Integral from lower to upper of cos^2(pi (t - center) / (2 half_width)), the
+// enclosed current of one cos^2 hump of the sum_cossq profiles.
+double CosSqHumpIntegral(double center, double half_width, double lower,
+                         double upper) {
+  const auto primitive = [center, half_width](double t) {
+    return 0.5 * (t - center) + half_width / (2.0 * M_PI) *
+                                    std::sin(M_PI * (t - center) / half_width);
+  };
+  return primitive(upper) - primitive(lower);
+}
+}  // namespace
+
+// Enclosed current of coeffs[0] cos^2 humps in s of half-width
+// delta = 1 / (coeffs[0] - 1), centred on (i - 1) delta with amplitude
+// coeffs[i] for i = 1, ..., coeffs[0]; the two end humps are cut at s = 0 and
+// s = 1. Ported from Fortran VMEC pcurr 'sum_cossq_s'.
+double RadialProfiles::evalSumCossqS(const Eigen::VectorXd& coeffs, double x) {
+  const int num_humps = static_cast<int>(Coef(coeffs, 0));
+  if (num_humps < 2) {
+    return 0.0;
+  }
+  const double delta = 1.0 / (num_humps - 1);
+  double current = 0.0;
+  for (int i = 1; i <= num_humps; ++i) {
+    const double center = (i - 1) * delta;
+    const double lower = std::max(0.0, center - delta);
+    const double upper = std::min(x, std::min(center + delta, 1.0));
+    if (upper > lower) {
+      current +=
+          Coef(coeffs, i) * CosSqHumpIntegral(center, delta, lower, upper);
+    }
+  }
+  return current;
+}
+
+// The same humps placed in rho = sqrt(s), so the enclosed current is the
+// integral of hump times rho up to sqrt(s). Ported from Fortran VMEC pcurr
+// 'sum_cossq_sqrts'.
+double RadialProfiles::evalSumCossqSqrts(const Eigen::VectorXd& coeffs,
+                                         double x) {
+  const int num_humps = static_cast<int>(Coef(coeffs, 0));
+  if (num_humps < 2) {
+    return 0.0;
+  }
+  const double delta = 1.0 / (num_humps - 1);
+  const double rho = std::sqrt(std::max(x, 0.0));
+  double current = 0.0;
+  for (int i = 1; i <= num_humps; ++i) {
+    const double center = (i - 1) * delta;
+    const double lower = std::max(0.0, center - delta);
+    const double upper = std::min(rho, std::min(center + delta, 1.0));
+    if (upper <= lower) {
+      continue;
+    }
+    // antiderivative of t cos^2(pi (t - center) / (2 delta))
+    const auto primitive = [center, delta](double t) {
+      const double angle = M_PI * (t - center) / delta;
+      return 0.25 * t * t + delta * t / (2.0 * M_PI) * std::sin(angle) +
+             delta * delta / (2.0 * M_PI * M_PI) * std::cos(angle);
+    };
+    current += Coef(coeffs, i) * (primitive(upper) - primitive(lower));
+  }
+  return current;
+}
+
+// Up to seven cos^2 humps in s with their own amplitude coeffs[3 i], centre
+// coeffs[3 i + 1] and half-width coeffs[3 i + 2], each cut at s = 0 and
+// s = 1. Ported from Fortran VMEC pcurr 'sum_cossq_s_free'.
+double RadialProfiles::evalSumCossqSFree(const Eigen::VectorXd& coeffs,
+                                         double x) {
+  double current = 0.0;
+  for (int i = 0; i < 7; ++i) {
+    const double amplitude = Coef(coeffs, 3 * i);
+    const double center = Coef(coeffs, 3 * i + 1);
+    const double half_width = Coef(coeffs, 3 * i + 2);
+    if (amplitude == 0.0 || half_width <= 0.0) {
+      continue;
+    }
+    const double lower = std::max(0.0, center - half_width);
+    const double upper = std::min(x, std::min(center + half_width, 1.0));
+    if (upper > lower) {
+      current +=
+          amplitude * CosSqHumpIntegral(center, half_width, lower, upper);
+    }
+  }
+  return current;
 }
 
 void RadialProfiles::evalRadialProfiles(bool haveToFlipTheta,
@@ -730,7 +1135,10 @@ void RadialProfiles::evalRadialProfiles(bool haveToFlipTheta,
   // outermost value of enclosed current profile -->
   const double edgeCurrent = evalCurrProfile(1.0);
   Itor = 0.0;
-  // TODO(jons): eps*currv instead of eps*curtor?
+  // Fortran profil1d.f90 compares against EPSILON(pedge)*curtor in the same
+  // way. The guard exists to keep the division below from blowing up on a
+  // vanishing edge value; currv differs from curtor only by MU_0, so which of
+  // the two sets the scale makes no practical difference.
   if (std::abs(edgeCurrent) > std::abs(DBL_EPSILON * id_.curtor)) {
     // FACTOR OF SIGNGS NEEDED HERE, SINCE MATCH IS MADE TO LINE INTEGRAL OF
     // BSUBU (IN GETIOTA) ~ SIGNGS * CURTOR
@@ -804,9 +1212,13 @@ void RadialProfiles::evalRadialProfiles(bool haveToFlipTheta,
     const double toroidalFlux = std::min(torflux(fullGridPos), 1.0);
     iotaF[jF1 - r_.nsMinF1] = evalIotaProfile(toroidalFlux);
 
-    // TODO(jons): this is still weird
-    // TODO(jons): The particular amount of 2*pDamp can sometimes be adjusted in
-    // the range 0...1 to yield faster convergence.
+    // Fortran bdamp, from profil1d.f90. A linear ramp from 2*pDamp at the axis
+    // to 0 at the boundary, which with pDamp = 0.05 is 0.1 to 0. bcovar.f90
+    // uses it as lvv, the weight blending the two estimates of the covariant
+    // B_v on the full grid; hybridLambdaForce does the same here. That a
+    // time-step parameter sets a radial blending weight is odd, and the
+    // reference says so too. The amount can be adjusted in 0...1 to trade
+    // convergence speed.
     radialBlending[jF1 - r_.nsMinF1] = 2.0 * pDamp * (1.0 - fullGridPos);
 
     // even-m: no scaling
@@ -863,15 +1275,13 @@ void RadialProfiles::AccumulateVolumeAveragedSpectralWidth() const {
     }
   }  // jH
 
-#ifdef _OPENMP
-#pragma omp critical
-#endif  // _OPENMP
-
-  m_h_.RegisterSpectralWidthContribution(spectral_width_contribution);
-
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
+  SumOverThreads(&spectral_width_contribution.numerator, 1, r_.get_thread_id(),
+                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
+                 m_h_.SpectralWidthNumerator());
+  SumOverThreads(&spectral_width_contribution.denominator, 1,
+                 r_.get_thread_id(), r_.get_num_threads(),
+                 m_h_.thread_reduce_slots.data(),
+                 m_h_.SpectralWidthDenominator());
 }  // AccumulateVolumeAveragedSpectralWidth
 
 }  // namespace vmecpp

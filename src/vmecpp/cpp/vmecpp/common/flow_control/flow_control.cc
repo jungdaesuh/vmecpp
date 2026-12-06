@@ -5,8 +5,6 @@
 #include "vmecpp/common/flow_control/flow_control.h"
 
 #include "absl/log/check.h"
-#include "absl/log/log.h"
-
 #ifdef _OPENMP
 #include <omp.h>
 #endif  // _OPENMP
@@ -24,7 +22,7 @@ RestartReason RestartReasonFromInt(int restart_reason) {
     case 4:
       return RestartReason::HUGE_INITIAL_FORCES;
     default:
-      LOG(FATAL) << "Invalid restart_reason value: " << restart_reason;
+      __builtin_unreachable();
   }
 }
 
@@ -54,6 +52,7 @@ FlowControl::FlowControl(bool lfreeb, double delt, int num_grids,
   ijacob = 0;
   restart_reason = RestartReason::NO_RESTART;
   res0 = -1;
+  res1 = -1;
   delt0r = delt;
   multi_ns_grid = num_grids;
   neqs_old = 0;

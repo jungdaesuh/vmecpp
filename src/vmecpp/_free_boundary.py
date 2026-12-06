@@ -3,14 +3,28 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+import typing
 from pathlib import Path
 
 import jaxtyping as jt
 import numpy as np
 import pydantic
 
-from vmecpp._pydantic_numpy import BaseModelWithNumpy
+from vmecpp._pydantic_numpy import BaseModelWithNumpy, own_model_fields
 from vmecpp.cpp import _vmecpp  # type: ignore
+
+MagneticFieldFunction = typing.Callable[
+    [np.ndarray, np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray, np.ndarray],
+]
+"""External magnetic field of a free-boundary run as a function of position.
+
+Called as ``b_r, b_phi, b_z = f(r, phi, z)`` with 1D arrays of the cylindrical
+coordinates of points on the plasma boundary, ``phi`` the geometric toroidal angle,
+and returns the cylindrical components of the field at those points in Tesla.
+It is called once per vacuum thread and evaluation, each time on a subset of the
+boundary points.
+"""
 
 
 class MakegridParameters(BaseModelWithNumpy):
@@ -48,13 +62,16 @@ class MakegridParameters(BaseModelWithNumpy):
         cpp_obj: _vmecpp.MakegridParameters,
     ) -> MakegridParameters:
         makegrid_parameters = MakegridParameters(
-            **{attr: getattr(cpp_obj, attr) for attr in MakegridParameters.model_fields}
+            **{
+                attr: getattr(cpp_obj, attr)
+                for attr in own_model_fields(MakegridParameters)
+            }
         )
         return makegrid_parameters
 
     def _to_cpp_makegrid_parameters(self) -> _vmecpp.MakegridParameters:
         return _vmecpp.MakegridParameters(
-            *[getattr(self, attr) for attr in MakegridParameters.model_fields]
+            *[getattr(self, attr) for attr in own_model_fields(MakegridParameters)]
         )
 
     @staticmethod
@@ -122,8 +139,8 @@ class MagneticFieldResponseTable(BaseModelWithNumpy):
         """Convert the Pydantic object to a C++ MagneticFieldResponseTable object,
         avoiding a copy if possible."""
         # If vmecpp.MagneticFieldResponseTable was created from a C++ object, the
-        # arrays be views to the memory of the C++ object. We don't need to create
-        # a new object and just return the underling one.
+        # arrays are views to the memory of the C++ object. We don't need to create
+        # a new object and just return the underlying one.
         underlying = self.b_r.base
         if (
             isinstance(underlying, _vmecpp.MagneticFieldResponseTable)
@@ -140,7 +157,29 @@ class MagneticFieldResponseTable(BaseModelWithNumpy):
         )
 
 
+def write_mgrid_file(
+    coils_path: str | Path,
+    makegrid_parameters: MakegridParameters,
+    out_path: str | Path,
+    progress: typing.Callable[[str, int, int], None] | None = None,
+) -> None:
+    """Run MAKEGRID on a coils file and write the resulting mgrid NetCDF file.
+
+    `progress(stage, circuits_done, number_of_circuits)` is called before the first
+    circuit and after each circuit, for stage "B" (magnetic field) and "A" (vector
+    potential).
+    """
+    magnetic_configuration = _vmecpp.MagneticConfiguration.from_file(coils_path)
+    _vmecpp.write_makegrid_netcdf_file(
+        str(out_path),
+        makegrid_parameters._to_cpp_makegrid_parameters(),
+        magnetic_configuration,
+        progress,
+    )
+
+
 __all__ = [
     "MagneticFieldResponseTable",
     "MakegridParameters",
+    "write_mgrid_file",
 ]

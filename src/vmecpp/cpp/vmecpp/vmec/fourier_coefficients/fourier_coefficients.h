@@ -28,8 +28,16 @@ class FourierCoeffs {
   void setZero();
 
   void decomposeInto(FourierCoeffs& m_x, const Eigen::VectorXd& scalxc) const;
-  void m1Constraint(double scalingFactor,
+  // m = 1 polar constraint: rss <- f (rss + sigma zcs), zcs <- f (sigma rss -
+  // zcs), and rsc, zcc alike, with sigma = -sign_of_jacobian; self-inverse up
+  // to f.
+  void m1Constraint(double scalingFactor, int sign_of_jacobian,
                     std::optional<int> jMax = std::nullopt);
+
+  // Zero R and Z coefficients with m >= mpolGeom or n > ntorGeom; lambda is
+  // left untouched. On the force, this holds geometry at mpolGeom/ntorGeom
+  // while lambda keeps the full mpol/ntor resolution.
+  void maskGeometryAbove(int mpolGeom, int ntorGeom);
 
   // Get the sum of squared coefficients for R and Z.
   // If includeOffset is false, the (0,0)-coefficients for cos(mu)*cos(nv) are

@@ -5,6 +5,7 @@
 #include "vmecpp/common/magnetic_field_provider/magnetic_field_provider_lib.h"
 
 #include <algorithm>  // max
+#include <cstddef>
 #include <sstream>
 #include <vector>
 
@@ -23,28 +24,68 @@ using composed_types::FourierCoefficient1D;
 using composed_types::Normalize;
 using composed_types::Vector3d;
 
-absl::Status MagneticField(
-    const InfiniteStraightFilament &infinite_straight_filament, double current,
-    const std::vector<std::vector<double>> &evaluation_positions,
-    std::vector<std::vector<double>> &m_magnetic_field,
-    bool check_current_carrier) {
-  if (check_current_carrier) {
-    absl::Status status =
-        IsInfiniteStraightFilamentFullyPopulated(infinite_straight_filament);
-    if (!status.ok()) {
-      // Do not modify m_magnetic_field if the current carrier is not
-      // well-defined.
-      return status;
-    }
-  }
+namespace {
 
+// Point sets are held as (3, n) row-major matrices: the x, y and z components
+// are contiguous rows, the struct-of-arrays layout of ABSCAB's vectorized
+// polygon-filament routines. The nested-vector overloads of the public API
+// are converted into and out of this layout once per call.
+
+using FlatMatrix3Xd = Eigen::Matrix<double, 3, Eigen::Dynamic, Eigen::ColMajor>;
+
+RowMatrix3Xd ToRowMatrix(const std::vector<std::vector<double>>& positions) {
+  RowMatrix3Xd matrix(3, static_cast<Eigen::Index>(positions.size()));
+  for (Eigen::Index column = 0; column < matrix.cols(); ++column) {
+    const auto& position = positions[static_cast<std::size_t>(column)];
+    matrix.col(column) << position[0], position[1], position[2];
+  }
+  return matrix;
+}
+
+RowMatrix3Xd VerticesToRowMatrix(const PolygonFilament& polygon_filament) {
+  RowMatrix3Xd matrix(3, polygon_filament.vertices_size());
+  for (int i = 0; i < polygon_filament.vertices_size(); ++i) {
+    const Vector3d& vertex = polygon_filament.vertices(i);
+    matrix.col(i) << vertex.x(), vertex.y(), vertex.z();
+  }
+  return matrix;
+}
+
+void AddToVectors(const RowMatrix3Xd& contribution,
+                  std::vector<std::vector<double>>& m_target) {
+  for (Eigen::Index column = 0; column < contribution.cols(); ++column) {
+    auto& target = m_target[static_cast<std::size_t>(column)];
+    target[0] += contribution(0, column);
+    target[1] += contribution(1, column);
+    target[2] += contribution(2, column);
+  }
+}
+
+// ABSCAB's circular-filament routines take point sets as flat arrays in
+// array-of-structs order (x0, y0, z0, x1, y1, z1, ...).
+std::vector<double> Interleave(const RowMatrix3Xd& positions) {
+  std::vector<double> flat(static_cast<std::size_t>(positions.size()));
+  Eigen::Map<FlatMatrix3Xd>(flat.data(), 3, positions.cols()) = positions;
+  return flat;
+}
+
+void AddInterleaved(const std::vector<double>& flat, RowMatrix3Xd& m_target) {
+  m_target += Eigen::Map<const FlatMatrix3Xd>(flat.data(), 3, m_target.cols());
+}
+
+// The contribution of a single current carrier, added into m_contribution in
+// ABSCAB order. The current carrier is taken to have been checked already.
+
+void AddMagneticField(
+    const InfiniteStraightFilament& infinite_straight_filament, double current,
+    const RowMatrix3Xd& evaluation_positions, RowMatrix3Xd& m_contribution) {
   if (current == 0.0) {
-    // no current -> no modification
-    return absl::OkStatus();
+    // no current -> no contribution
+    return;
   }
   const double magnetic_field_scale = abscab::MU_0 * current / (2.0 * M_PI);
 
-  const Vector3d &direction = infinite_straight_filament.direction();
+  const Vector3d& direction = infinite_straight_filament.direction();
   const double direction_x = direction.x();
   const double direction_y = direction.y();
   const double direction_z = direction.z();
@@ -59,16 +100,15 @@ absl::Status MagneticField(
   const double normalized_direction_y = direction_y / direction_length;
   const double normalized_direction_z = direction_z / direction_length;
 
-  const Vector3d &origin = infinite_straight_filament.origin();
+  const Vector3d& origin = infinite_straight_filament.origin();
   const double origin_x = origin.x();
   const double origin_y = origin.y();
   const double origin_z = origin.z();
 
-  const std::size_t num_evaluation_locations = evaluation_positions.size();
-  for (std::size_t i = 0; i < num_evaluation_locations; ++i) {
-    const double evaluation_position_x = evaluation_positions[i][0];
-    const double evaluation_position_y = evaluation_positions[i][1];
-    const double evaluation_position_z = evaluation_positions[i][2];
+  for (Eigen::Index i = 0; i < evaluation_positions.cols(); ++i) {
+    const double evaluation_position_x = evaluation_positions(0, i);
+    const double evaluation_position_y = evaluation_positions(1, i);
+    const double evaluation_position_z = evaluation_positions(2, i);
 
     // connection vector from evaluation position to origin on filament
     const double delta_eval_origin_x = origin_x - evaluation_position_x;
@@ -139,36 +179,23 @@ absl::Status MagneticField(
         toroidal_unit_vector_z * magnetic_field_strength;
 
     // add to target storage
-    m_magnetic_field[i][0] += magnetic_field_vector_x;
-    m_magnetic_field[i][1] += magnetic_field_vector_y;
-    m_magnetic_field[i][2] += magnetic_field_vector_z;
+    m_contribution(0, i) += magnetic_field_vector_x;
+    m_contribution(1, i) += magnetic_field_vector_y;
+    m_contribution(2, i) += magnetic_field_vector_z;
   }
+}  // AddMagneticField for InfiniteStraightFilament
 
-  return absl::OkStatus();
-}  // MagneticField for InfiniteStraightFilament
-
-absl::Status MagneticField(
-    const CircularFilament &circular_filament, double current,
-    const std::vector<std::vector<double>> &evaluation_positions,
-    std::vector<std::vector<double>> &m_magnetic_field,
-    bool check_current_carrier) {
-  if (check_current_carrier) {
-    absl::Status status = IsCircularFilamentFullyPopulated(circular_filament);
-    if (!status.ok()) {
-      // Do not modify m_magnetic_field if the current carrier is not
-      // well-defined.
-      return status;
-    }
-  }
-
-  const Vector3d &center_vector = circular_filament.center();
+void AddMagneticField(const CircularFilament& circular_filament, double current,
+                      const RowMatrix3Xd& evaluation_positions,
+                      RowMatrix3Xd& m_contribution) {
+  const Vector3d& center_vector = circular_filament.center();
   std::vector<double> center = {
       center_vector.x(),
       center_vector.y(),
       center_vector.z(),
   };
 
-  const Vector3d &normal_vector = circular_filament.normal();
+  const Vector3d& normal_vector = circular_filament.normal();
   std::vector<double> normal = {
       normal_vector.x(),
       normal_vector.y(),
@@ -177,338 +204,175 @@ absl::Status MagneticField(
 
   const double radius = circular_filament.radius();
 
-  const int number_evaluation_positions =
-      static_cast<int>(evaluation_positions.size());
+  // ABSCAB declares its inputs non-const without writing through them.
+  std::vector<double> flat_positions = Interleave(evaluation_positions);
+  std::vector<double> flat_contribution(flat_positions.size(), 0.0);
+  abscab::magneticFieldCircularFilament(
+      center.data(), normal.data(), radius, current,
+      static_cast<int>(evaluation_positions.cols()), flat_positions.data(),
+      flat_contribution.data());
+  AddInterleaved(flat_contribution, m_contribution);
+}  // AddMagneticField for CircularFilament
 
-  std::vector<double> evaluation_positions_1d(number_evaluation_positions * 3);
+void AddMagneticField(const PolygonFilament& polygon_filament, double current,
+                      const RowMatrix3Xd& evaluation_positions,
+                      RowMatrix3Xd& m_contribution) {
+  const RowMatrix3Xd vertices = VerticesToRowMatrix(polygon_filament);
+  const Eigen::Index num_vertices = vertices.cols();
+  const Eigen::Index num_positions = evaluation_positions.cols();
 
-  // convert evaluation_positions into double[] array for abscab
-  // in array-of-structs order (x0, y0, z0, x1, y1, z1, x2, y2, z2, ...)
-  for (int i = 0; i < number_evaluation_positions; ++i) {
-    evaluation_positions_1d[i * 3 + 0] = evaluation_positions[i][0];
-    evaluation_positions_1d[i * 3 + 1] = evaluation_positions[i][1];
-    evaluation_positions_1d[i * 3 + 2] = evaluation_positions[i][2];
-  }
-
-  // target storage for magnetic field needs to be initialized to zero,
-  // as abscab methods only add and do not initialize
-  std::vector<double> magnetic_field_1d(number_evaluation_positions * 3, 0.0);
-
-  abscab::magneticFieldCircularFilament(center.data(), normal.data(), radius,
-                                        current, number_evaluation_positions,
-                                        evaluation_positions_1d.data(),
-                                        magnetic_field_1d.data());
-
-  // convert magneticField from abscab format and add to provided vectors
-  for (int i = 0; i < number_evaluation_positions; ++i) {
-    m_magnetic_field[i][0] += magnetic_field_1d[i * 3 + 0];
-    m_magnetic_field[i][1] += magnetic_field_1d[i * 3 + 1];
-    m_magnetic_field[i][2] += magnetic_field_1d[i * 3 + 2];
-  }
-
-  return absl::OkStatus();
-}  // MagneticField for CircularFilament
-
-absl::Status MagneticField(
-    const PolygonFilament &polygon_filament, double current,
-    const std::vector<std::vector<double>> &evaluation_positions,
-    std::vector<std::vector<double>> &m_magnetic_field,
-    bool check_current_carrier) {
-  if (check_current_carrier) {
-    absl::Status status = IsPolygonFilamentFullyPopulated(polygon_filament);
-    if (!status.ok()) {
-      // Do not modify m_magnetic_field if the current carrier is not
-      // well-defined.
-      return status;
-    }
-  }
-
-  const int number_evaluation_positions =
-      static_cast<int>(evaluation_positions.size());
-
-  std::vector<double> evaluation_positions_1d(number_evaluation_positions * 3);
-
-  // convert evaluation_positions into double[] array for abscab
-  // in array-of-structs order (x0, y0, z0, x1, y1, z1, x2, y2, z2, ...)
-  for (int i = 0; i < number_evaluation_positions; ++i) {
-    evaluation_positions_1d[i * 3 + 0] = evaluation_positions[i][0];
-    evaluation_positions_1d[i * 3 + 1] = evaluation_positions[i][1];
-    evaluation_positions_1d[i * 3 + 2] = evaluation_positions[i][2];
-  }
-
-  // target storage for magnetic field needs to be initialized to zero,
-  // as abscab methods only add and not initialize
-  std::vector<double> magnetic_field_1d(number_evaluation_positions * 3, 0.0);
-
-  std::vector<double> vertices_1d(polygon_filament.vertices_size() * 3);
-
-  // copy filament geometry into one-dimensional array for ABSCAB
-  for (int i = 0; i < polygon_filament.vertices_size(); ++i) {
-    const Vector3d &vertex = polygon_filament.vertices(i);
-    vertices_1d[i * 3 + 0] = vertex.x();
-    vertices_1d[i * 3 + 1] = vertex.y();
-    vertices_1d[i * 3 + 2] = vertex.z();
-  }
-
+  // Rows of a row-major matrix are contiguous: x, y, z start at data() + k * n.
   abscab::magneticFieldPolygonFilament(
-      polygon_filament.vertices_size(), vertices_1d.data(), current,
-      number_evaluation_positions, evaluation_positions_1d.data(),
-      magnetic_field_1d.data());
+      static_cast<int>(num_vertices), vertices.data(),
+      vertices.data() + num_vertices, vertices.data() + 2 * num_vertices,
+      current, static_cast<int>(num_positions), evaluation_positions.data(),
+      evaluation_positions.data() + num_positions,
+      evaluation_positions.data() + 2 * num_positions, m_contribution.data(),
+      m_contribution.data() + num_positions,
+      m_contribution.data() + 2 * num_positions);
+}  // AddMagneticField for PolygonFilament
 
-  // convert magneticField from abscab format and add to provided vectors
-  for (int i = 0; i < number_evaluation_positions; ++i) {
-    m_magnetic_field[i][0] += magnetic_field_1d[i * 3 + 0];
-    m_magnetic_field[i][1] += magnetic_field_1d[i * 3 + 1];
-    m_magnetic_field[i][2] += magnetic_field_1d[i * 3 + 2];
+void AddVectorPotential(const CircularFilament& circular_filament,
+                        double current,
+                        const RowMatrix3Xd& evaluation_positions,
+                        RowMatrix3Xd& m_contribution) {
+  const Vector3d& center_vector = circular_filament.center();
+  std::vector<double> center = {
+      center_vector.x(),
+      center_vector.y(),
+      center_vector.z(),
+  };
+
+  const Vector3d& normal_vector = circular_filament.normal();
+  std::vector<double> normal = {
+      normal_vector.x(),
+      normal_vector.y(),
+      normal_vector.z(),
+  };
+
+  const double radius = circular_filament.radius();
+
+  // Negated because abscab's circular-filament vector potential has the
+  // opposite sign convention to its polygon-filament one and to both of its
+  // magnetic-field routines. With the negation, A is parallel to the current
+  // that produces it, which agrees with MAKEGRID and with the closed form
+  // checked in VectorPotential.CheckCircularFilament.
+  // ABSCAB declares its inputs non-const without writing through them.
+  std::vector<double> flat_positions = Interleave(evaluation_positions);
+  std::vector<double> flat_contribution(flat_positions.size(), 0.0);
+  abscab::vectorPotentialCircularFilament(
+      center.data(), normal.data(), radius, -current,
+      static_cast<int>(evaluation_positions.cols()), flat_positions.data(),
+      flat_contribution.data());
+  AddInterleaved(flat_contribution, m_contribution);
+}  // AddVectorPotential for CircularFilament
+
+void AddVectorPotential(const PolygonFilament& polygon_filament, double current,
+                        const RowMatrix3Xd& evaluation_positions,
+                        RowMatrix3Xd& m_contribution) {
+  const RowMatrix3Xd vertices = VerticesToRowMatrix(polygon_filament);
+  const Eigen::Index num_vertices = vertices.cols();
+  const Eigen::Index num_positions = evaluation_positions.cols();
+
+  // Rows of a row-major matrix are contiguous: x, y, z start at data() + k * n.
+  abscab::vectorPotentialPolygonFilament(
+      static_cast<int>(num_vertices), vertices.data(),
+      vertices.data() + num_vertices, vertices.data() + 2 * num_vertices,
+      current, static_cast<int>(num_positions), evaluation_positions.data(),
+      evaluation_positions.data() + num_positions,
+      evaluation_positions.data() + 2 * num_positions, m_contribution.data(),
+      m_contribution.data() + num_positions,
+      m_contribution.data() + 2 * num_positions);
+}  // AddVectorPotential for PolygonFilament
+
+// The current of a coil within a serial circuit.
+// NOTE: Re-compute the circuit current "from scratch" in every iteration.
+// Otherwise, the number of winding of the different coils
+// all get multiplied on top of each other for each successive coil!
+double CoilCurrent(const SerialCircuit& serial_circuit, const Coil& coil) {
+  if (coil.has_num_windings()) {
+    return serial_circuit.current() * coil.num_windings();
   }
+  // assume num_windings = 1, if not provided
+  return serial_circuit.current();
+}
 
-  return absl::OkStatus();
-}  // MagneticField for PolygonFilament
+absl::Status UnsupportedCurrentCarrier(const CurrentCarrier& current_carrier) {
+  std::stringstream error_message;
+  error_message << "current carrier type ";
+  error_message << current_carrier.type_case();
+  error_message << " not implemented yet.";
+  return absl::InvalidArgumentError(error_message.str());
+}
 
-absl::Status MagneticField(
-    const MagneticConfiguration &magnetic_configuration,
-    const std::vector<std::vector<double>> &evaluation_positions,
-    std::vector<std::vector<double>> &m_magnetic_field,
-    bool check_current_carrier) {
-  if (check_current_carrier) {
-    absl::Status status =
-        IsMagneticConfigurationFullyPopulated(magnetic_configuration);
-    if (!status.ok()) {
-      // Do not modify m_magnetic_field if the current carrier is not
-      // well-defined.
-      return status;
-    }
-  }
+// Walk the current carriers of a MagneticConfiguration and add each
+// contribution into m_target. Every carrier gets a freshly zeroed scratch
+// buffer that is added on afterwards, so contributions are summed in the same
+// order and with the same rounding as when each carrier is evaluated on its
+// own.
+absl::Status AccumulateMagneticField(
+    const MagneticConfiguration& magnetic_configuration,
+    const RowMatrix3Xd& evaluation_positions, RowMatrix3Xd& m_target) {
+  RowMatrix3Xd contribution =
+      RowMatrix3Xd::Zero(3, evaluation_positions.cols());
 
-  for (const SerialCircuit &serial_circuit :
+  for (const SerialCircuit& serial_circuit :
        magnetic_configuration.serial_circuits()) {
     if (!serial_circuit.has_current() || serial_circuit.current() == 0.0) {
       // skip contributions with assumed zero current
       continue;
     }
 
-    for (const Coil &coil : serial_circuit.coils()) {
-      // NOTE: Re-compute the circuit current "from scratch" in every iteration.
-      // Otherwise, the number of winding of the different coils
-      // all get multiplied on top of each other for each successive coil!
-      double current = 0.0;
-      if (coil.has_num_windings()) {
-        current = serial_circuit.current() * coil.num_windings();
-      } else {
-        // assume num_windings = 1, if not provided
-        current = serial_circuit.current();
-      }
+    for (const Coil& coil : serial_circuit.coils()) {
+      const double current = CoilCurrent(serial_circuit, coil);
 
-      for (const CurrentCarrier &current_carrier : coil.current_carriers()) {
+      for (const CurrentCarrier& current_carrier : coil.current_carriers()) {
+        contribution.setZero();
         switch (current_carrier.type_case()) {
           case CurrentCarrier::TypeCase::kInfiniteStraightFilament:
-            CHECK_OK(MagneticField(current_carrier.infinite_straight_filament(),
-                                   current, evaluation_positions,
-                                   m_magnetic_field, false));
+            AddMagneticField(current_carrier.infinite_straight_filament(),
+                             current, evaluation_positions, contribution);
             break;
           case CurrentCarrier::TypeCase::kCircularFilament:
-            CHECK_OK(MagneticField(current_carrier.circular_filament(), current,
-                                   evaluation_positions, m_magnetic_field,
-                                   false));
+            AddMagneticField(current_carrier.circular_filament(), current,
+                             evaluation_positions, contribution);
             break;
           case CurrentCarrier::TypeCase::kPolygonFilament:
-            CHECK_OK(MagneticField(current_carrier.polygon_filament(), current,
-                                   evaluation_positions, m_magnetic_field,
-                                   false));
+            AddMagneticField(current_carrier.polygon_filament(), current,
+                             evaluation_positions, contribution);
             break;
           case CurrentCarrier::TypeCase::kTypeNotSet:
             // consider as empty CurrentCarrier -> ignore
-            break;
+            continue;
           default:
-            std::stringstream error_message;
-            error_message << "current carrier type ";
-            error_message << current_carrier.type_case();
-            error_message << " not implemented yet.";
-            LOG(FATAL) << error_message.str();
+            return UnsupportedCurrentCarrier(current_carrier);
         }
+        m_target += contribution;
       }  // CurrentCarrier
     }  // Coil
   }  // SerialCircuit
 
   return absl::OkStatus();
-}  // MagneticField for MagneticConfiguration
+}  // AccumulateMagneticField
 
-// ----------------
+absl::Status AccumulateVectorPotential(
+    const MagneticConfiguration& magnetic_configuration,
+    const RowMatrix3Xd& evaluation_positions, RowMatrix3Xd& m_target) {
+  RowMatrix3Xd contribution =
+      RowMatrix3Xd::Zero(3, evaluation_positions.cols());
 
-// The magnetic vector potential diverges for an infinite straight filament,
-// so there is no method to compute a contribution from it here.
-
-absl::Status VectorPotential(
-    const CircularFilament &circular_filament, double current,
-    const std::vector<std::vector<double>> &evaluation_positions,
-    std::vector<std::vector<double>> &m_vector_potential,
-    bool check_current_carrier) {
-  if (check_current_carrier) {
-    absl::Status status = IsCircularFilamentFullyPopulated(circular_filament);
-    if (!status.ok()) {
-      // Do not modify m_vector_potential if the current carrier is not
-      // well-defined.
-      return status;
-    }
-  }
-
-  const Vector3d &center_vector = circular_filament.center();
-  std::vector<double> center = {
-      center_vector.x(),
-      center_vector.y(),
-      center_vector.z(),
-  };
-
-  const Vector3d &normal_vector = circular_filament.normal();
-  std::vector<double> normal = {
-      normal_vector.x(),
-      normal_vector.y(),
-      normal_vector.z(),
-  };
-
-  const double radius = circular_filament.radius();
-
-  const int number_evaluation_positions =
-      static_cast<int>(evaluation_positions.size());
-
-  std::vector<double> evaluation_positions_1d(number_evaluation_positions * 3);
-
-  // convert evaluation_positions into double[] array for abscab
-  // in array-of-structs order (x0, y0, z0, x1, y1, z1, x2, y2, z2, ...)
-  for (int i = 0; i < number_evaluation_positions; ++i) {
-    evaluation_positions_1d[i * 3 + 0] = evaluation_positions[i][0];
-    evaluation_positions_1d[i * 3 + 1] = evaluation_positions[i][1];
-    evaluation_positions_1d[i * 3 + 2] = evaluation_positions[i][2];
-  }
-
-  // target storage for magnetic field needs to be initialized to zero,
-  // as abscab methods only add and do not initialize
-  std::vector<double> vector_potential_1d(number_evaluation_positions * 3, 0.0);
-
-  // FIXME(jons): Figure out what the actual sign definition must be.
-  // For now, adjusted to agree with MAKEGRID.
-  abscab::vectorPotentialCircularFilament(center.data(), normal.data(), radius,
-                                          -current, number_evaluation_positions,
-                                          evaluation_positions_1d.data(),
-                                          vector_potential_1d.data());
-
-  // convert magneticField from abscab format and add to provided vectors
-  for (int i = 0; i < number_evaluation_positions; ++i) {
-    m_vector_potential[i][0] += vector_potential_1d[i * 3 + 0];
-    m_vector_potential[i][1] += vector_potential_1d[i * 3 + 1];
-    m_vector_potential[i][2] += vector_potential_1d[i * 3 + 2];
-  }
-
-  return absl::OkStatus();
-}  // VectorPotential for CircularFilament
-
-absl::Status VectorPotential(
-    const PolygonFilament &polygon_filament, double current,
-    const std::vector<std::vector<double>> &evaluation_positions,
-    std::vector<std::vector<double>> &m_vector_potential,
-    bool check_current_carrier) {
-  if (check_current_carrier) {
-    absl::Status status = IsPolygonFilamentFullyPopulated(polygon_filament);
-    if (!status.ok()) {
-      // Do not modify m_magnetic_field if the current carrier is not
-      // well-defined.
-      return status;
-    }
-  }
-
-  const int number_evaluation_positions =
-      static_cast<int>(evaluation_positions.size());
-
-  std::vector<double> evaluation_positions_1d(number_evaluation_positions * 3);
-
-  // convert evaluation_positions into double[] array for abscab
-  // in array-of-structs order (x0, y0, z0, x1, y1, z1, x2, y2, z2, ...)
-  for (int i = 0; i < number_evaluation_positions; ++i) {
-    evaluation_positions_1d[i * 3 + 0] = evaluation_positions[i][0];
-    evaluation_positions_1d[i * 3 + 1] = evaluation_positions[i][1];
-    evaluation_positions_1d[i * 3 + 2] = evaluation_positions[i][2];
-  }
-
-  // target storage for magnetic field needs to be initialized to zero,
-  // as abscab methods only add and not initialize
-  std::vector<double> vector_potential_1d(number_evaluation_positions * 3, 0.0);
-
-  std::vector<double> vertices_1d(polygon_filament.vertices_size() * 3);
-
-  // copy filament geometry into one-dimensional array for ABSCAB
-  for (int i = 0; i < polygon_filament.vertices_size(); ++i) {
-    const Vector3d &vertex = polygon_filament.vertices(i);
-    vertices_1d[i * 3 + 0] = vertex.x();
-    vertices_1d[i * 3 + 1] = vertex.y();
-    vertices_1d[i * 3 + 2] = vertex.z();
-  }
-
-  abscab::vectorPotentialPolygonFilament(
-      polygon_filament.vertices_size(), vertices_1d.data(), current,
-      number_evaluation_positions, evaluation_positions_1d.data(),
-      vector_potential_1d.data());
-
-  // convert magneticField from abscab format and add to provided vectors
-  for (int i = 0; i < number_evaluation_positions; ++i) {
-    m_vector_potential[i][0] += vector_potential_1d[i * 3 + 0];
-    m_vector_potential[i][1] += vector_potential_1d[i * 3 + 1];
-    m_vector_potential[i][2] += vector_potential_1d[i * 3 + 2];
-  }
-
-  return absl::OkStatus();
-}  // VectorPotential for PolygonFilament
-
-absl::Status VectorPotential(
-    const MagneticConfiguration &magnetic_configuration,
-    const std::vector<std::vector<double>> &evaluation_positions,
-    std::vector<std::vector<double>> &m_vector_potential,
-    bool check_current_carrier) {
-  if (check_current_carrier) {
-    absl::Status status =
-        IsMagneticConfigurationFullyPopulated(magnetic_configuration);
-    if (!status.ok()) {
-      // Do not modify m_vector_potential if the current carrier is not
-      // well-defined.
-      return status;
-    }
-
-    // Check that no InfiniteStraightFilament is present in the
-    // MagneticConfiguration, as the magnetic vector potential diverges for this
-    // type of current carrier.
-    for (const SerialCircuit &serial_circuit :
-         magnetic_configuration.serial_circuits()) {
-      for (const Coil &coil : serial_circuit.coils()) {
-        for (const CurrentCarrier &current_carrier : coil.current_carriers()) {
-          if (current_carrier.has_infinite_straight_filament()) {
-            return absl::InvalidArgumentError(
-                "Cannot compute the magnetic vector potential of an infinite "
-                "straight filament.");
-          }
-        }
-      }
-    }
-  }
-
-  for (const SerialCircuit &serial_circuit :
+  for (const SerialCircuit& serial_circuit :
        magnetic_configuration.serial_circuits()) {
     if (!serial_circuit.has_current() || serial_circuit.current() == 0.0) {
       // skip contributions with assumed zero current
       continue;
     }
 
-    for (const Coil &coil : serial_circuit.coils()) {
-      // NOTE: Re-compute the circuit current "from scratch" in every iteration.
-      // Otherwise, the number of winding of the different coils
-      // all get multiplied on top of each other for each successive coil!
-      double current = 0.0;
-      if (coil.has_num_windings()) {
-        current = serial_circuit.current() * coil.num_windings();
-      } else {
-        // assume num_windings = 1, if not provided
-        current = serial_circuit.current();
-      }
+    for (const Coil& coil : serial_circuit.coils()) {
+      const double current = CoilCurrent(serial_circuit, coil);
 
-      for (const CurrentCarrier &current_carrier : coil.current_carriers()) {
+      for (const CurrentCarrier& current_carrier : coil.current_carriers()) {
+        contribution.setZero();
         switch (current_carrier.type_case()) {
           case CurrentCarrier::TypeCase::kInfiniteStraightFilament:
             // The magnetic vector potential diverges for an infinite straight
@@ -519,35 +383,268 @@ absl::Status VectorPotential(
                           "infinite straight filament.";
             break;
           case CurrentCarrier::TypeCase::kCircularFilament:
-            CHECK_OK(VectorPotential(current_carrier.circular_filament(),
-                                     current, evaluation_positions,
-                                     m_vector_potential, false));
+            AddVectorPotential(current_carrier.circular_filament(), current,
+                               evaluation_positions, contribution);
             break;
           case CurrentCarrier::TypeCase::kPolygonFilament:
-            CHECK_OK(VectorPotential(current_carrier.polygon_filament(),
-                                     current, evaluation_positions,
-                                     m_vector_potential, false));
+            AddVectorPotential(current_carrier.polygon_filament(), current,
+                               evaluation_positions, contribution);
             break;
           case CurrentCarrier::TypeCase::kTypeNotSet:
             // consider as empty CurrentCarrier -> ignore
-            break;
+            continue;
           default:
-            std::stringstream error_message;
-            error_message << "current carrier type ";
-            error_message << current_carrier.type_case();
-            error_message << " not implemented yet.";
-            LOG(FATAL) << error_message.str();
+            return UnsupportedCurrentCarrier(current_carrier);
         }
+        m_target += contribution;
       }  // CurrentCarrier
     }  // Coil
   }  // SerialCircuit
 
   return absl::OkStatus();
+}  // AccumulateVectorPotential
+
+// The magnetic vector potential diverges for an infinite straight filament, so
+// a MagneticConfiguration carrying one has no vector potential to report.
+absl::Status CheckFreeOfInfiniteStraightFilaments(
+    const MagneticConfiguration& magnetic_configuration) {
+  for (const SerialCircuit& serial_circuit :
+       magnetic_configuration.serial_circuits()) {
+    for (const Coil& coil : serial_circuit.coils()) {
+      for (const CurrentCarrier& current_carrier : coil.current_carriers()) {
+        if (current_carrier.has_infinite_straight_filament()) {
+          return absl::InvalidArgumentError(
+              "Cannot compute the magnetic vector potential of an infinite "
+              "straight filament.");
+        }
+      }
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status MagneticField(
+    const InfiniteStraightFilament& infinite_straight_filament, double current,
+    const std::vector<std::vector<double>>& evaluation_positions,
+    std::vector<std::vector<double>>& m_magnetic_field,
+    bool check_current_carrier) {
+  if (check_current_carrier) {
+    absl::Status status =
+        IsInfiniteStraightFilamentFullyPopulated(infinite_straight_filament);
+    if (!status.ok()) {
+      // Do not modify m_magnetic_field if the current carrier is not
+      // well-defined.
+      return status;
+    }
+  }
+
+  const RowMatrix3Xd positions = ToRowMatrix(evaluation_positions);
+  RowMatrix3Xd contribution = RowMatrix3Xd::Zero(3, positions.cols());
+
+  AddMagneticField(infinite_straight_filament, current, positions,
+                   contribution);
+  AddToVectors(contribution, m_magnetic_field);
+
+  return absl::OkStatus();
+}  // MagneticField for InfiniteStraightFilament
+
+absl::Status MagneticField(
+    const CircularFilament& circular_filament, double current,
+    const std::vector<std::vector<double>>& evaluation_positions,
+    std::vector<std::vector<double>>& m_magnetic_field,
+    bool check_current_carrier) {
+  if (check_current_carrier) {
+    absl::Status status = IsCircularFilamentFullyPopulated(circular_filament);
+    if (!status.ok()) {
+      // Do not modify m_magnetic_field if the current carrier is not
+      // well-defined.
+      return status;
+    }
+  }
+
+  const RowMatrix3Xd positions = ToRowMatrix(evaluation_positions);
+  RowMatrix3Xd contribution = RowMatrix3Xd::Zero(3, positions.cols());
+
+  AddMagneticField(circular_filament, current, positions, contribution);
+  AddToVectors(contribution, m_magnetic_field);
+
+  return absl::OkStatus();
+}  // MagneticField for CircularFilament
+
+absl::Status MagneticField(
+    const PolygonFilament& polygon_filament, double current,
+    const std::vector<std::vector<double>>& evaluation_positions,
+    std::vector<std::vector<double>>& m_magnetic_field,
+    bool check_current_carrier) {
+  if (check_current_carrier) {
+    absl::Status status = IsPolygonFilamentFullyPopulated(polygon_filament);
+    if (!status.ok()) {
+      // Do not modify m_magnetic_field if the current carrier is not
+      // well-defined.
+      return status;
+    }
+  }
+
+  const RowMatrix3Xd positions = ToRowMatrix(evaluation_positions);
+  RowMatrix3Xd contribution = RowMatrix3Xd::Zero(3, positions.cols());
+
+  AddMagneticField(polygon_filament, current, positions, contribution);
+  AddToVectors(contribution, m_magnetic_field);
+
+  return absl::OkStatus();
+}  // MagneticField for PolygonFilament
+
+absl::Status MagneticField(
+    const MagneticConfiguration& magnetic_configuration,
+    const std::vector<std::vector<double>>& evaluation_positions,
+    std::vector<std::vector<double>>& m_magnetic_field,
+    bool check_current_carrier) {
+  if (check_current_carrier) {
+    absl::Status status =
+        IsMagneticConfigurationFullyPopulated(magnetic_configuration);
+    if (!status.ok()) {
+      // Do not modify m_magnetic_field if the current carrier is not
+      // well-defined.
+      return status;
+    }
+  }
+
+  const RowMatrix3Xd positions = ToRowMatrix(evaluation_positions);
+  RowMatrix3Xd result = RowMatrix3Xd::Zero(3, positions.cols());
+  absl::Status status =
+      AccumulateMagneticField(magnetic_configuration, positions, result);
+  AddToVectors(result, m_magnetic_field);
+  return status;
+}  // MagneticField for MagneticConfiguration
+
+absl::Status MagneticField(const MagneticConfiguration& magnetic_configuration,
+                           const RowMatrix3Xd& evaluation_positions,
+                           RowMatrix3Xd& m_magnetic_field,
+                           bool check_current_carrier) {
+  CHECK_EQ(m_magnetic_field.cols(), evaluation_positions.cols())
+      << "one magnetic field vector per evaluation position is required";
+
+  if (check_current_carrier) {
+    absl::Status status =
+        IsMagneticConfigurationFullyPopulated(magnetic_configuration);
+    if (!status.ok()) {
+      // Do not modify m_magnetic_field if the current carrier is not
+      // well-defined.
+      return status;
+    }
+  }
+
+  return AccumulateMagneticField(magnetic_configuration, evaluation_positions,
+                                 m_magnetic_field);
+}  // MagneticField for MagneticConfiguration, Eigen layout
+
+// ----------------
+
+absl::Status VectorPotential(
+    const CircularFilament& circular_filament, double current,
+    const std::vector<std::vector<double>>& evaluation_positions,
+    std::vector<std::vector<double>>& m_vector_potential,
+    bool check_current_carrier) {
+  if (check_current_carrier) {
+    absl::Status status = IsCircularFilamentFullyPopulated(circular_filament);
+    if (!status.ok()) {
+      // Do not modify m_vector_potential if the current carrier is not
+      // well-defined.
+      return status;
+    }
+  }
+
+  const RowMatrix3Xd positions = ToRowMatrix(evaluation_positions);
+  RowMatrix3Xd contribution = RowMatrix3Xd::Zero(3, positions.cols());
+
+  AddVectorPotential(circular_filament, current, positions, contribution);
+  AddToVectors(contribution, m_vector_potential);
+
+  return absl::OkStatus();
+}  // VectorPotential for CircularFilament
+
+absl::Status VectorPotential(
+    const PolygonFilament& polygon_filament, double current,
+    const std::vector<std::vector<double>>& evaluation_positions,
+    std::vector<std::vector<double>>& m_vector_potential,
+    bool check_current_carrier) {
+  if (check_current_carrier) {
+    absl::Status status = IsPolygonFilamentFullyPopulated(polygon_filament);
+    if (!status.ok()) {
+      // Do not modify m_vector_potential if the current carrier is not
+      // well-defined.
+      return status;
+    }
+  }
+
+  const RowMatrix3Xd positions = ToRowMatrix(evaluation_positions);
+  RowMatrix3Xd contribution = RowMatrix3Xd::Zero(3, positions.cols());
+
+  AddVectorPotential(polygon_filament, current, positions, contribution);
+  AddToVectors(contribution, m_vector_potential);
+
+  return absl::OkStatus();
+}  // VectorPotential for PolygonFilament
+
+absl::Status VectorPotential(
+    const MagneticConfiguration& magnetic_configuration,
+    const std::vector<std::vector<double>>& evaluation_positions,
+    std::vector<std::vector<double>>& m_vector_potential,
+    bool check_current_carrier) {
+  if (check_current_carrier) {
+    absl::Status status =
+        IsMagneticConfigurationFullyPopulated(magnetic_configuration);
+    if (!status.ok()) {
+      // Do not modify m_vector_potential if the current carrier is not
+      // well-defined.
+      return status;
+    }
+
+    status = CheckFreeOfInfiniteStraightFilaments(magnetic_configuration);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+
+  const RowMatrix3Xd positions = ToRowMatrix(evaluation_positions);
+  RowMatrix3Xd result = RowMatrix3Xd::Zero(3, positions.cols());
+  absl::Status status =
+      AccumulateVectorPotential(magnetic_configuration, positions, result);
+  AddToVectors(result, m_vector_potential);
+  return status;
 }  // VectorPotential for MagneticConfiguration
 
+absl::Status VectorPotential(
+    const MagneticConfiguration& magnetic_configuration,
+    const RowMatrix3Xd& evaluation_positions, RowMatrix3Xd& m_vector_potential,
+    bool check_current_carrier) {
+  CHECK_EQ(m_vector_potential.cols(), evaluation_positions.cols())
+      << "one vector potential per evaluation position is required";
+
+  if (check_current_carrier) {
+    absl::Status status =
+        IsMagneticConfigurationFullyPopulated(magnetic_configuration);
+    if (!status.ok()) {
+      // Do not modify m_vector_potential if the current carrier is not
+      // well-defined.
+      return status;
+    }
+
+    status = CheckFreeOfInfiniteStraightFilaments(magnetic_configuration);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+
+  return AccumulateVectorPotential(magnetic_configuration, evaluation_positions,
+                                   m_vector_potential);
+}  // VectorPotential for MagneticConfiguration, Eigen layout
+
 absl::StatusOr<double> LinkingCurrent(
-    const MagneticConfiguration &magnetic_configuration,
-    const CurveRZFourier &axis_coefficients) {
+    const MagneticConfiguration& magnetic_configuration,
+    const CurveRZFourier& axis_coefficients) {
   static constexpr double kMu0 = 4.0e-7 * M_PI;
 
   // check that axis geometry is fully populated
@@ -592,9 +689,9 @@ absl::StatusOr<double> LinkingCurrent(
     double axis_tangent_z = 0.0;
     for (int coefficient_index = 0; coefficient_index < num_coefficients;
          ++coefficient_index) {
-      const FourierCoefficient1D &coeff_r =
+      const FourierCoefficient1D& coeff_r =
           axis_coefficients.r(coefficient_index);
-      const FourierCoefficient1D &coeff_z =
+      const FourierCoefficient1D& coeff_z =
           axis_coefficients.z(coefficient_index);
 
       // mode numbers have been checked to be the same for R and Z in

@@ -28,6 +28,9 @@ namespace vmecpp {
 struct VmecInternalResults {
   int sign_of_jacobian;
 
+  // Scale that converts the solver's lambda variable to physical lambda.
+  double lamscale;
+
   // total number of full-grid points
   int num_full;
 
@@ -361,8 +364,14 @@ struct CovariantBDerivatives {
 
 struct JxBOutFileContents {
   // (num_full, nZnT)
+  // sqrt(g) * j^theta
   RowMatrixXd itheta;
+
+  // (num_full, nZnT)
+  // sqrt(g) * j^phi
   RowMatrixXd izeta;
+
+  // sqrt(g) * (j^theta B_theta + j^phi * B_phi) = sqrt(g) * j.B
   RowMatrixXd bdotk;
 
   Eigen::VectorXd amaxfor;
@@ -417,17 +426,20 @@ struct MercierStabilityIntermediateQuantities {
   // normalized toroidal flux on full-grid
   Eigen::VectorXd s;
 
-  // magnetic shear == radial derivative of iota on full grid
+  // magnetic shear == radial derivative of iota
+  // d(iota)/dPhi on full grid
   Eigen::VectorXd shear;
 
-  // magnetic well == d^2V/ds^2 on full grid
+  // magnetic well
+  // d(VP)/d(PHI) = d^2(V)/d(Phi)^2 on full grid
   Eigen::VectorXd vpp;
 
-  // radial derivative of kinetic pressure on full grid
-  Eigen::VectorXd d_pressure_d_s;
+  // radial derivative of kinetic pressure
+  // dp/dPhi on full grid
+  Eigen::VectorXd d_pressure_d_phi;
 
-  // d(I_tor)/ds on full grid
-  Eigen::VectorXd d_toroidal_current_d_s;
+  // d(I_tor)/dPhi on full grid
+  Eigen::VectorXd d_toroidal_current_d_phi;
 
   // real, physical d(phi)/ds on half-grid
   Eigen::VectorXd phip_realH;
@@ -439,33 +451,32 @@ struct MercierStabilityIntermediateQuantities {
   // toroidal current on half-grid
   Eigen::VectorXd torcur;
 
-  // Jacobian on full-grid
+  // Jacobian on full-grid; first s-based, later flux-based (phi)
   // (num_full, nZnT)
   RowMatrixXd gsqrt_full;
 
-  // B \cdot j on full-grid
+  // mu_0 * j.B on full-grid
   // (num_full, nZnT)
   RowMatrixXd bdotj;
 
-  // 1.0 / gpp on full-grid
+  // 1.0 / |grad Phi|^2 on full-grid
   // (num_full, nZnT)
-  // TODO(jons): figure out what this really is
   RowMatrixXd gpp;
 
   // |B|^2 on half grid
   // (num_half, nZnT)
   RowMatrixXd b2;
 
-  // <1/B**2> on full-grid
+  // <1/B^2> on full-grid
   Eigen::VectorXd tpp;
 
-  // <b*b/|grad-phi|**3> on full-grid
+  // <B.B/|grad-phi|^2> = <B^2/|grad-phi|^2> on full-grid
   Eigen::VectorXd tbb;
 
-  // <j*b/|grad-phi|**3>
+  // <j.B/|grad-phi|^2> on full-grid
   Eigen::VectorXd tjb;
 
-  // <(j*b)2/b**2*|grad-phi|**3>
+  // // <(j.B)^2/(B^2 * |grad-phi|^2)> on full-grid
   Eigen::VectorXd tjj;
 
   bool operator==(const MercierStabilityIntermediateQuantities&) const =
@@ -498,43 +509,51 @@ struct MercierFileContents {
   // rotational transform on full grid
   Eigen::VectorXd iota;
 
-  // magnetic shear == radial derivative of iota on full grid
+  // magnetic shear == radial derivative of iota
+  // d(iota)/dPhi / dV/dPhi = d(iota)/dV on full grid
   Eigen::VectorXd shear;
 
-  // dV/ds on full grid
-  Eigen::VectorXd d_volume_d_s;
+  // dV/dPhi on full grid
+  Eigen::VectorXd d_volume_d_phi;
 
-  // magnetic well == d^2V/ds^2 on full grid
+  // magnetic well
+  // -signgs * d^2(V)/d(Phi)^2 on full grid
   Eigen::VectorXd well;
 
   // I_tor on full grid
   Eigen::VectorXd toroidal_current;
 
-  // d(I_tor)/ds on full grid
-  Eigen::VectorXd d_toroidal_current_d_s;
+  // d(I_tor)/ds / dV/dPhi = d(I_tor)/dV on full grid
+  Eigen::VectorXd d_toroidal_current_d_volume;
 
   // kinetic pressure on full grid
   Eigen::VectorXd pressure;
 
-  // radial derivative of kinetic pressure on full grid
-  Eigen::VectorXd d_pressure_d_s;
+  // radial derivative of kinetic pressure
+  // dp/dPhi / dV/dPhi = dp/dV on full grid
+  Eigen::VectorXd d_pressure_d_volume;
 
   // -------------------
 
-  // Mercier criterion on full grid
-  Eigen::VectorXd DMerc;
-
-  // shear contribution to Mercier criterion on full grid
+  // shear contribution to Mercier criterion
+  // (iota')^2 / 4 on full grid
   Eigen::VectorXd Dshear;
 
-  // magnetic well contribution to Mercier criterion on full grid
-  Eigen::VectorXd Dwell;
-
-  // toroidal current contribution to Mercier criterion on full grid
+  // toroidal current contribution to Mercier criterion
+  // -iota' * [<j.B/|grad-phi|^2> - I' * <B^2/|grad-phi|^2>] on full grid
   Eigen::VectorXd Dcurr;
 
-  // geodesic curvature contribution to Mercier criterion on full grid
+  // magnetic well contribution to Mercier criterion
+  // p' * [V'' - p' * <1/B^2>] * <B^2/|grad-phi|^2> on full grid
+  Eigen::VectorXd Dwell;
+
+  // geodesic curvature contribution to Mercier criterion
+  // ( <j.B/|grad-phi|^2> )^2 - <B^2/|grad-phi|^2> * <(j.B)^2/(B^2 *
+  // |grad-phi|^2)> on full grid
   Eigen::VectorXd Dgeod;
+
+  // Mercier criterion on full grid
+  Eigen::VectorXd DMerc;
 
   bool operator==(const MercierFileContents&) const = default;
   bool operator!=(const MercierFileContents& o) const { return !(*this == o); }
@@ -559,8 +578,8 @@ struct Threed1FirstTableIntermediate {
   // [num_half] surface-averaged beta profile
   Eigen::VectorXd beta_vol;
 
-  // [num_half] <tau / R> / V'
-  // TODO(jons): figure out what this really is
+  // [num_half] <tau / R> / V', which is the flux-surface average of 1/R;
+  // written to wout as over_r
   Eigen::VectorXd overr;
 
   // plasma beta on magnetic axis
@@ -898,6 +917,44 @@ struct Threed1AxisGeometry {
   static constexpr char H5key[] = "/threed1_axis_geometry";
 };
 
+// Edge quantities reported for a free-boundary run: the boundary geometry, the
+// plasma-side and vacuum-side pressures both as first established and as
+// converged, and the cylindrical field components on either side of the
+// boundary. freeb_data in Fortran VMEC. Every array is (nZeta,
+// nThetaReduced), and all are zero for a fixed-boundary run.
+struct Threed1FreeBoundary {
+  RowMatrixXd rb;
+  RowMatrixXd phib;
+  RowMatrixXd zb;
+  RowMatrixXd bsqmhdi;
+  RowMatrixXd bsqvaci;
+  RowMatrixXd bsqmhdf;
+  RowMatrixXd bsqvacf;
+  RowMatrixXd bredge;
+  RowMatrixXd bpedge;
+  RowMatrixXd bzedge;
+  RowMatrixXd brv;
+  RowMatrixXd bphiv;
+  RowMatrixXd bzv;
+
+  bool operator==(const Threed1FreeBoundary&) const = default;
+  bool operator!=(const Threed1FreeBoundary& o) const { return !(*this == o); }
+
+  // Write object to the specified HDF5 file, under key this->H5key.
+  absl::Status WriteTo(H5::H5File& file) const;
+
+  // Load contents of `from_file` into the specified instance.
+  // The file is expected to have the same schema as the one produced by
+  // WriteTo.
+  static absl::Status LoadInto(Threed1FreeBoundary& m_obj,
+                               H5::H5File& from_file);
+
+  // Named H5key like the other serializable structs here: WRITEMEMBER and
+  // READMEMBER expand the name unqualified.
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr const char* H5key = "/threed1_free_boundary";
+};
+
 // beta values from volume averages over plasma
 struct Threed1Betas {
   // beta total
@@ -1167,6 +1224,7 @@ struct WOutFileContents {
   Eigen::VectorXd force_residual_z;
   Eigen::VectorXd force_residual_lambda;
   Eigen::VectorXd delbsq;
+  Eigen::VectorXd lcfs_force;
   Eigen::VectorXi restart_reason_timetrace;
 
   // Gradient of the energy at each iteration
@@ -1199,8 +1257,12 @@ struct WOutFileContents {
 
   std::vector<std::string> curlabel;
 
-  // currently unused
+  // [2 * mnpd] sin(mu - nv) coefficients, then cos(mu - nv).
   Eigen::VectorXd potvac;
+
+  // [mnpd] mode numbers of potvac; not written by Fortran VMEC.
+  Eigen::VectorXi xmpot;
+  Eigen::VectorXi xnpot;
 
   // -------------------
   // mode numbers for Fourier coefficient arrays below
@@ -1241,18 +1303,20 @@ struct WOutFileContents {
   // half-grid: covariant B_\zeta
   RowMatrixXd bsubvmnc;
 
-  // half-grid: covariant B_s
-  RowMatrixXd bsubsmns;
-
   // full-grid: covariant B_s
-  // NOTE: new with respect to Fortran VMEC
-  RowMatrixXd bsubsmns_full;
+  RowMatrixXd bsubsmns;
 
   // half-grid: contravariant B^\theta
   RowMatrixXd bsupumnc;
 
   // half-grid: contravariant B^\zeta
   RowMatrixXd bsupvmnc;
+
+  // full-grid: sqrt(g) * J^\theta, Fourier coefficients (cos)
+  RowMatrixXd currumnc;
+
+  // full-grid: sqrt(g) * J^\zeta, Fourier coefficients (cos)
+  RowMatrixXd currvmnc;
 
   // -------------------
   // non-stellarator-symmetric Fourier coefficients
@@ -1285,18 +1349,20 @@ struct WOutFileContents {
   // half-grid: covariant B_\zeta
   RowMatrixXd bsubvmns;
 
-  // half-grid: covariant B_s
-  RowMatrixXd bsubsmnc;
-
   // full-grid: covariant B_s
-  // NOTE: new with respect to Fortran VMEC
-  RowMatrixXd bsubsmnc_full;
+  RowMatrixXd bsubsmnc;
 
   // half-grid: contravariant B^\theta
   RowMatrixXd bsupumns;
 
   // half-grid: contravariant B^\zeta
   RowMatrixXd bsupvmns;
+
+  // full-grid: sqrt(g) * J^\theta, Fourier coefficients (sin)
+  RowMatrixXd currumns;
+
+  // full-grid: sqrt(g) * J^\zeta, Fourier coefficients (sin)
+  RowMatrixXd currvmns;
 
   bool operator==(const WOutFileContents&) const = default;
   bool operator!=(const WOutFileContents& o) const { return !(*this == o); }
@@ -1332,6 +1398,7 @@ struct OutputQuantities {
   Threed1Volumetrics threed1_volumetrics;
   Threed1AxisGeometry threed1_axis;
   Threed1Betas threed1_betas;
+  Threed1FreeBoundary threed1_free_boundary;
   Threed1ShafranovIntegrals threed1_shafranov_integrals;
   WOutFileContents wout;
   VmecINDATA indata;
@@ -1340,24 +1407,41 @@ struct OutputQuantities {
   bool operator!=(const OutputQuantities& o) const { return !(*this == o); }
 
   // Write the output quantities to the HDF5 file at the specified path.
-  // If a file already exists, it is overwritten.
+  // If a file already exists, it is overwritten. A file HDF5 cannot create or
+  // write is reported as kInternal.
   absl::Status Save(const std::filesystem::path& path) const;
 
   // Return a OutputQuantities instance populated with the contents of the
   // specified HDF5 file. The file is expected to have the same schema as the
-  // one produced by OutputQuantities::Save.
+  // one produced by OutputQuantities::Save. A file HDF5 cannot open or read is
+  // reported as kInternal.
   static absl::StatusOr<OutputQuantities> Load(
       const std::filesystem::path& path);
+
+ private:
+  // Save and Load on an open file; HDF5 reports a failure in them by throwing
+  // an H5::Exception.
+  absl::Status WriteTo(H5::H5File& file) const;
+  static absl::StatusOr<OutputQuantities> ReadFrom(H5::H5File& file);
 };
 
 // Compute the output quantities of VMEC++.
 // With respect to Fortran VMEC, this is equivalent to the fileout subroutine,
 // but without the actual file writing routines.
+// Assemble the free-boundary edge quantities. The arrays stay zero unless the
+// run is free-boundary.
+Threed1FreeBoundary ComputeThreed1FreeBoundary(
+    const Sizes& s, const FlowControl& fc,
+    const HandoverStorage& handover_storage,
+    const VmecInternalResults& vmec_internal_results,
+    const CylindricalComponentsOfB& b_cylindrical);
+
 OutputQuantities ComputeOutputQuantities(
     int sign_of_jacobian, const VmecINDATA& indata, const Sizes& s,
     const FlowControl& fc, const VmecConstants& constants,
     const FourierBasisFastPoloidal& t, const HandoverStorage& h,
     const std::string& mgrid_mode,
+    const std::vector<std::string>& coil_group_names,
     const std::vector<std::unique_ptr<RadialPartitioning> >&
         radial_partitioning,
     const std::vector<std::unique_ptr<FourierGeometry> >& decomposed_x,
@@ -1374,6 +1458,16 @@ VmecInternalResults GatherDataFromThreads(
         radial_partitioning,
     const std::vector<std::unique_ptr<FourierGeometry> >& decomposed_x,
     const std::vector<std::unique_ptr<IdealMhdModel> >& models_from_threads,
+    const std::vector<std::unique_ptr<RadialProfiles> >& radial_profiles);
+
+// gather the spectral state and the flux profiles MakeGeometry needs, without
+// the real-space fields; a view of the state during the iteration
+VmecInternalResults GatherSpectralStateFromThreads(
+    int sign_of_jacobian, const Sizes& s, const FlowControl& fc,
+    const VmecConstants& constants,
+    const std::vector<std::unique_ptr<RadialPartitioning> >&
+        radial_partitioning,
+    const std::vector<std::unique_ptr<FourierGeometry> >& decomposed_x,
     const std::vector<std::unique_ptr<RadialProfiles> >& radial_profiles);
 
 // mesh blending for B_zeta back to half-grid
@@ -1425,12 +1519,49 @@ CovariantBDerivatives LowPassFilterCovariantB(
 void ExtrapolateBSubS(const Sizes& s, const FlowControl& fc,
                       BSubSFull& m_bsubs_full);
 
+// Half-to-full radial derivative of a covariant tangential field. Odd poloidal
+// harmonics are differentiated as sqrt(s) times a smooth remainder.
+RowMatrixXd ComputeCovariantBRadialDerivative(
+    const Sizes& s, const FlowControl& fc,
+    const VmecInternalResults& vmec_internal_results, const RowMatrixXd& field);
+
+// Re-compute the full-grid covariant B_s on interior surfaces (jF = 1 .. ns-2)
+// by solving the radial force-balance equation
+//   bsupu * d(B_s)/du + bsupv * d(B_s)/dv = brho
+// in spectral space, where brho is the (sqrt(g)-weighted) radial-component
+// residual of the momentum equation. This is the lbsubs path of Fortran
+// VMEC's jxbforce + getbsubs; the call site invokes this when
+// VmecINDATA::lbsubs == true. The default lbsubs == false path keeps the
+// half->full interpolation already produced by PutBSubSOnFullGrid.
+//
+// On return:
+//   - m_bsubs_full.bsubs_full(jF, kl) is the radial-force-balance B_s on
+//     every interior full-grid surface jF in [1, ns-2]. Axis (jF = 0) and
+//     edge (jF = ns-1) are left untouched here and filled in the subsequent
+//     call to ExtrapolateBSubS.
+//   - m_covariant_b_derivatives.{bsubsu,bsubsv}(jF, kl) are the corresponding
+//     spectral derivatives, replacing the values left by
+//     LowPassFilterCovariantB on the interior surfaces.
+//
+// The flux-surface-averaged radial force balance is subtracted from the RHS
+// before the solve, since the local equation has no solution otherwise (the
+// integral of bsupu * dB_s/du + bsupv * dB_s/dv over the surface is zero).
+//
+// Radial derivatives use sqrt(s) regularization for odd poloidal harmonics.
+// Both stellarator parities are included for lasym. If the linear solve fails,
+// a warning is logged and the surface keeps its metric B_s.
+void RecomputeBSubSFromRadialForceBalance(
+    const Sizes& s, const FlowControl& fc, const FourierBasisFastPoloidal& t,
+    const VmecInternalResults& vmec_internal_results, BSubSFull& m_bsubs_full,
+    CovariantBDerivatives& m_covariant_b_derivatives);
+
 JxBOutFileContents ComputeJxBOutputFileContents(
     const Sizes& s, const FlowControl& fc,
     const VmecInternalResults& vmec_internal_results,
     const BSubSFull& bsubs_full,
     const CovariantBDerivatives& covariant_b_derivatives,
-    const bool return_outputs_even_if_not_converged, VmecStatus vmec_status);
+    const bool return_outputs_even_if_not_converged, VmecStatus vmec_status,
+    bool regularize_radial_derivatives = false);
 
 MercierStabilityIntermediateQuantities ComputeIntermediateMercierQuantities(
     const Sizes& s, const FlowControl& fc,
@@ -1497,21 +1628,24 @@ WOutFileContents ComputeWOutFileContents(
     const VmecINDATA& indata, const Sizes& s, const FourierBasisFastPoloidal& t,
     const FlowControl& fc, const VmecConstants& constants,
     const HandoverStorage& handover_storage, const std::string& mgrid_mode,
-    VmecInternalResults& m_vmec_internal_results, const BSubSHalf& bsubs_half,
+    const std::vector<std::string>& coil_group_names,
+    VmecInternalResults& m_vmec_internal_results, const BSubSFull& bsubs_full,
     const MercierFileContents& mercier, const JxBOutFileContents& jxbout,
     const Threed1FirstTableIntermediate& threed1_first_table_intermediate,
     const Threed1FirstTable& threed1_first_table,
     const Threed1GeometricAndMagneticQuantities& threed1_geomag,
     const Threed1AxisGeometry& threed1_axis, const Threed1Betas& threed1_betas,
-    VmecStatus vmec_status, int iter2);
+    const Threed1FreeBoundary& threed1_free_boundary, VmecStatus vmec_status,
+    int iter2);
 
 // Compare the contents of a test wout object against a reference wout object,
 // exiting with an error in case of mismatches.
 // The comparison is performed using the specified tolerance in the "relabs"
-// metric.
-void CompareWOut(const WOutFileContents& test_wout,
-                 const WOutFileContents& expected_wout, double tolerance,
-                 bool check_equal_niter = true);
+// metric. The current densities jcuru, jcurv are curl(B) quantities that
+// amplify the rounding of the converged state; under vectorized/optimized
+// builds they do not reproduce to the same tolerance as the profiles across
+// machines. Pass current_density_tolerance > 0 to compare those two with a
+// looser bound while keeping every other quantity at tolerance.
 }  // namespace vmecpp
 
 #endif  // VMECPP_VMEC_OUTPUT_QUANTITIES_OUTPUT_QUANTITIES_H_

@@ -8,6 +8,13 @@ permissions:
   contents: read
   pull-requests: write
 
+# CI-only dependency workarounds, see .github/constraints.txt and .github/uv.toml
+env:
+  PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints.txt
+  UV_CONSTRAINT: ${{ github.workspace }}/.github/constraints.txt
+  PIP_ONLY_BINARY: netCDF4
+  UV_CONFIG_FILE: ${{ github.workspace }}/.github/uv.toml
+
 jobs:
   benchmark:
     runs-on: ubuntu-22.04
@@ -15,35 +22,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python for the Enzyme object build
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake libnetcdf-dev liblapack-dev libomp-dev libhdf5-dev
+      - name: Build Enzyme force-derivative objects
+        id: enzyme
+        uses: ./.github/actions/build-enzyme-objects
 
-      - name: Install vmecpp with benchmark dependencies
-        run: |
-          pip install uv
-          uv pip install --system -v .[benchmark]
-
+      # Shared environment + run; PR runs compare and comment but never write
+      # back (auto-push stays false).
       - name: Run benchmarks
-        run: |
-          pytest benchmarks/test_benchmarks.py --benchmark-json=benchmark_results.json
-
-      - name: Compare benchmark result
-        if: github.event_name == 'pull_request'
-        uses: benchmark-action/github-action-benchmark@v1.21.0
+        uses: ./.github/actions/run-benchmarks
+        env:
+          CMAKE_ARGS: >-
+            -DVMECPP_ENABLE_ENZYME=ON
+            -DVMECPP_ENZYME_JVP_OBJECT=${{ steps.enzyme.outputs.jvp-object }}
+            -DVMECPP_ENZYME_VJP_OBJECT=${{ steps.enzyme.outputs.vjp-object }}
         with:
-          tool: "pytest"
-          output-file-path: benchmark_results.json
-          gh-pages-branch: benchmark-runs
-          benchmark-data-dir-path: benchmarks
-          auto-push: false
-          comment-on-alert: true
-          alert-threshold: "150%"
-          fail-on-alert: false
+          auto-push: "false"
+          comment-on-alert: "true"
           github-token: ${{ secrets.GITHUB_TOKEN }}

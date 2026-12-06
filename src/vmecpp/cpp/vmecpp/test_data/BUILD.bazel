@@ -12,6 +12,24 @@ filegroup(
 )
 
 filegroup(
+    name = "circular_tokamak",
+    visibility = ["//visibility:public"],
+    srcs = [
+        "circular_tokamak.json",
+    ],
+)
+
+filegroup(
+    name = "up_down_asym",
+    visibility = ["//visibility:public"],
+    srcs = [
+        "input.up_down_asym_current",
+        "up_down_asym.json",
+        "up_down_asym_current.json",
+    ],
+)
+
+filegroup(
     name = "solovev_analytical",
     visibility = ["//visibility:public"],
     srcs = [
@@ -36,7 +54,16 @@ filegroup(
     visibility = ["//visibility:public"],
     srcs = [
         "cth_like_fixed_bdy.json",
+        "cth_like_fixed_bdy_asym.json",
+        "cth_like_fixed_bdy_asym_iota.json",
+        "cth_like_fixed_bdy_iota.json",
+        "cth_like_fixed_bdy_spline_pressure.json",
+        "input.cth_like_fixed_bdy_spline_pressure",
+        "wout_cth_like_fixed_bdy_spline_pressure.nc",
         "input.cth_like_fixed_bdy",
+        "input.cth_like_fixed_bdy_asym",
+        "input.cth_like_fixed_bdy_asym_iota",
+        "input.cth_like_fixed_bdy_iota",
         "wout_cth_like_fixed_bdy.nc",
     ],
 )
@@ -72,5 +99,84 @@ filegroup(
         "cth_like_free_bdy.json",
         "input.cth_like_free_bdy",
         "wout_cth_like_free_bdy.nc",
+    ],
+)
+
+filegroup(
+    name = "cth_like_free_bdy_asym",
+    visibility = ["//visibility:public"],
+    srcs = [
+        "cth_like_free_bdy_asym.json",
+        "mgrid_cth_like_asym.nc",
+    ],
+)
+
+filegroup(
+    name = "solovev_free_bdy",
+    visibility = ["//visibility:public"],
+    srcs = [
+        "coils.solovev",
+        "makegrid_parameters_solovev.json",
+        "solovev_free_bdy.json",
+        "input.solovev_free_bdy",
+        "mgrid_solovev.nc",
+        "wout_solovev_free_bdy.nc",
+    ],
+)
+
+filegroup(
+    name = "solovev_free_bdy_lforbal",
+    visibility = ["//visibility:public"],
+    srcs = [
+        "solovev_free_bdy_lforbal.json",
+        "mgrid_solovev.nc",
+        "wout_solovev_free_bdy_T.nc",
+    ],
+)
+
+filegroup(
+    name = "cth_like_free_bdy_multigrid",
+    visibility = ["//visibility:public"],
+    srcs = [
+        "mgrid_cth_like.nc",
+        "cth_like_free_bdy_multigrid.json",
+    ],
+)
+
+filegroup(
+    name = "li383_low_res",
+    visibility = ["//visibility:public"],
+    srcs = [
+        "li383_low_res.json",
+    ],
+)
+
+filegroup(
+    name = "cth_like_free_bdy_iota",
+    visibility = ["//visibility:public"],
+    srcs = [
+        "cth_like_free_bdy_iota.json",
+        "input.cth_like_free_bdy_iota",
+        "mgrid_cth_like.nc",
+        "wout_cth_like_free_bdy_iota.nc",
+    ],
+)
+
+filegroup(
+    name = "up_down_asym_wout",
+    visibility = ["//visibility:public"],
+    srcs = [
+        "input.up_down_asym",
+        "wout_up_down_asym.nc",
+        "wout_up_down_asym_current.nc",
+    ],
+)
+
+filegroup(
+    name = "cth_like_fixed_bdy_asym_wout",
+    visibility = ["//visibility:public"],
+    srcs = [
+        "wout_cth_like_fixed_bdy_asym.nc",
+        "wout_cth_like_fixed_bdy_asym_iota.nc",
     ],
 )

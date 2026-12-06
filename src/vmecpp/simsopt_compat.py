@@ -21,6 +21,13 @@ from vmecpp import (  # noqa: F401
     ensure_vmecpp_input,
     is_vmec2000_input,
 )
+from vmecpp._qs import (  # noqa: F401
+    # Quasisymmetry objectives, the VMEC++ counterpart to
+    # simsopt.mhd.vmec_diagnostics.QuasisymmetryRatioResidual.
+    magnetic_field_strength,
+    quasisymmetry_residuals,
+    quasisymmetry_total,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -146,8 +153,9 @@ class Vmec(Optimizable):
             # object, but the mpol/ntor values of either the vmec object
             # or the boundary surface object can be changed independently
             # by the user.
+            mpol, ntor = self._last_mpol_ntor(self.indata)
             mpol_for_surfacerzfourier, ntor_for_surfacerzfourier = (
-                self._surface_rzfourier_resolution(self.indata.mpol, self.indata.ntor)
+                self._surface_rzfourier_resolution(mpol, ntor)
             )
             self._boundary = SurfaceRZFourier.from_nphi_ntheta(
                 nfp=self.indata.nfp,
@@ -162,8 +170,8 @@ class Vmec(Optimizable):
 
             # Transfer boundary shape data from indata to _boundary:
             vi = self.indata
-            for m in range(vi.mpol):
-                for n in range(2 * vi.ntor + 1):
+            for m in range(mpol):
+                for n in range(2 * ntor + 1):
                     self._boundary.rc[m, n] = vi.rbc[m, n]
                     self._boundary.zs[m, n] = vi.zbs[m, n]
                     if vi.lasym:
@@ -294,25 +302,25 @@ class Vmec(Optimizable):
         """Return the plasma aspect ratio."""
         self.run()
         assert self.wout is not None
-        return self.wout.aspect
+        return float(self.wout.aspect)
 
     def volume(self) -> float:
         """Return the volume inside the VMEC last closed flux surface."""
         self.run()
         assert self.wout is not None
-        return self.wout.volume_p
+        return float(self.wout.volume_p)
 
     def iota_axis(self) -> float:
         """Return the rotational transform on axis."""
         self.run()
         assert self.wout is not None
-        return self.wout.iotaf[0]
+        return float(self.wout.iotaf[0])
 
     def iota_edge(self) -> float:
         """Return the rotational transform at the boundary."""
         self.run()
         assert self.wout is not None
-        return self.wout.iotaf[-1]
+        return float(self.wout.iotaf[-1])
 
     def mean_iota(self) -> float:
         """Return the mean rotational transform.
@@ -420,7 +428,7 @@ class Vmec(Optimizable):
         mu0 = 4 * np.pi * (1.0e-7)
         # The formula in the next line follows from Ampere's law:
         # \int \vec{B} dot (d\vec{r} / d phi) d phi = mu_0 I.
-        return 2 * np.pi * bvco / mu0
+        return float(2 * np.pi * bvco / mu0)
 
     @property
     def boundary(self) -> SurfaceRZFourier:
@@ -429,11 +437,23 @@ class Vmec(Optimizable):
     @boundary.setter
     def boundary(self, boundary: SurfaceRZFourier) -> None:
         if boundary is not self._boundary:
-            logging.debug("Replacing surface in boundary setter")
+            logger.debug("Replacing surface in boundary setter")
             self.remove_parent(self._boundary)
             self._boundary = boundary
             self.append_parent(boundary)
             self.need_to_run_code = True
+
+    @staticmethod
+    def _last_mpol_ntor(indata: vmecpp.VmecInput) -> tuple[int, int]:
+        """(indata.mpol, indata.ntor) as plain ints.
+
+        VmecInput.mpol/.ntor may also be a Fourier-resolution continuation schedule (a
+        sequence); SIMSOPT's SurfaceRZFourier only has a single resolution, so the last
+        (finest, target) entry of the schedule is used.
+        """
+        mpol = indata.mpol if isinstance(indata.mpol, int) else int(indata.mpol[-1])
+        ntor = indata.ntor if isinstance(indata.ntor, int) else int(indata.ntor[-1])
+        return mpol, ntor
 
     @staticmethod
     def _surface_rzfourier_resolution(mpol: int, ntor: int) -> tuple[int, int]:
@@ -462,16 +482,15 @@ class Vmec(Optimizable):
             raise RuntimeError(msg)
         assert self.indata is not None
         vi = self.indata  # Shorthand
-        target_mpol, target_ntor = self._surface_rzfourier_resolution(
-            self.indata.mpol, self.indata.ntor
-        )
+        mpol, ntor = self._last_mpol_ntor(self.indata)
+        target_mpol, target_ntor = self._surface_rzfourier_resolution(mpol, ntor)
         boundary_RZFourier = self._resize_surface_rzfourier(
             self.boundary.to_RZFourier().copy(),
             target_mpol,
             target_ntor,
         )
-        vi.rbc.fill(0.0)
-        vi.zbs.fill(0.0)
+        np.asarray(vi.rbc).fill(0.0)
+        np.asarray(vi.zbs).fill(0.0)
         rbs = None
         zbc = None
         if vi.lasym:
@@ -483,8 +502,7 @@ class Vmec(Optimizable):
             zbc.fill(0.0)
 
         # Transfer boundary shape data from the surface object to VMEC:
-        ntor = self.indata.ntor
-        for m in range(self.indata.mpol):
+        for m in range(mpol):
             for n in range(2 * ntor + 1):
                 vi.rbc[m, n] = boundary_RZFourier.get_rc(m, n - ntor)
                 vi.zbs[m, n] = boundary_RZFourier.get_zs(m, n - ntor)
@@ -541,11 +559,7 @@ class Vmec(Optimizable):
 
     def set_mpol_ntor(self, new_mpol: int, new_ntor: int):
         assert self.indata is not None
-        # Converting to and back is a bit unfortunate, but avoids
-        # having the resize method both in C++ and Python
-        indata_wrapper = self.indata._to_cpp_vmecindata()
-        indata_wrapper._set_mpol_ntor(new_mpol, new_ntor)
-        self.indata = vmecpp.VmecInput._from_cpp_vmecindata(indata_wrapper)
+        self.indata.resize(new_mpol, new_ntor)
 
         mpol_for_surfacerzfourier, ntor_for_surfacerzfourier = (
             self._surface_rzfourier_resolution(new_mpol, new_ntor)

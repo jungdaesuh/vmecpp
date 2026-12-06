@@ -13,14 +13,42 @@
 
 namespace vmecpp {
 
-Sizes::Sizes(const VmecINDATA& id)
-    : Sizes(id.lasym, id.nfp, id.mpol, id.ntor, id.ntheta, id.nzeta) {}
+namespace {
+// The vacuum potential's cutoff is the plasma's unless raised by the input.
+int VacuumCutoff(int vacuum, int plasma) {
+  return vacuum > plasma ? vacuum : plasma;
+}
 
-Sizes::Sizes(bool lasym, int nfp, int mpol, int ntor, int ntheta, int nzeta)
+// The tangential grid has to resolve the larger of the plasma's and the
+// vacuum potential's cutoffs; these are the Nyquist minima computeDerivedSizes
+// applies for the plasma's, evaluated for the larger one.
+int NthetaForVacuum(const VmecINDATA& id) {
+  return std::max(id.ntheta, 2 * VacuumCutoff(id.vacuum_mpol, id.mpol) + 6);
+}
+
+int NzetaForVacuum(const VmecINDATA& id) {
+  const int ntor = VacuumCutoff(id.vacuum_ntor, id.ntor);
+  if (ntor > 0 && id.nzeta < 2 * ntor + 4) {
+    return 2 * ntor + 4;
+  }
+  return id.nzeta;
+}
+}  // namespace
+
+Sizes::Sizes(const VmecINDATA& id)
+    : Sizes(id.lasym, id.nfp, id.mpol, id.ntor, NthetaForVacuum(id),
+            NzetaForVacuum(id), id.mpol_geometry, id.ntor_geometry) {}
+
+Sizes::Sizes(bool lasym, int nfp, int mpol, int ntor, int ntheta, int nzeta,
+             int mpol_geometry, int ntor_geometry)
     : lasym(lasym),
       nfp(nfp),
       mpol(mpol),
       ntor(ntor),
+      mpolGeometry((mpol_geometry < 1 || mpol_geometry > mpol) ? mpol
+                                                               : mpol_geometry),
+      ntorGeometry((ntor_geometry < 0 || ntor_geometry > ntor) ? ntor
+                                                               : ntor_geometry),
       ntheta(ntheta),
       nZeta(nzeta) {
   computeDerivedSizes();
@@ -58,9 +86,8 @@ void Sizes::computeDerivedSizes() {
 
   // nzeta
   if (ntor == 0 && nZeta < 1) {
-    // Tokamak (ntor=0) needs (at least) nzeta=1
-    // I think this implies that (in principle, not reasonable) one could do an
-    // axisymmetric run with nzeta > 1 ...
+    // Tokamak (ntor=0) needs (at least) nzeta=1; a larger nzeta is allowed and
+    // carries the same geometry in every toroidal plane.
     nZeta = 1;
   }
 

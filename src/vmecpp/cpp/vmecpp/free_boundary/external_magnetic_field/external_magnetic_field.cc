@@ -4,25 +4,41 @@
 // SPDX-License-Identifier: MIT
 #include "vmecpp/free_boundary/external_magnetic_field/external_magnetic_field.h"
 
+#include <cmath>
+
 #include "abscab/abscab.hh"
 #include "absl/algorithm/container.h"
 
 namespace vmecpp {
 
-ExternalMagneticField::ExternalMagneticField(const Sizes* s,
-                                             const TangentialPartitioning* tp,
-                                             const SurfaceGeometry* sg,
-                                             const MGridProvider* mgrid)
-    : s_(*s), tp_(*tp), sg_(*sg), mgrid_(*mgrid) {
-  // nzeta points per each of the nfp field periods,
+ExternalMagneticField::ExternalMagneticField(
+    const Sizes* s, const TangentialPartitioning* tp, const SurfaceGeometry* sg,
+    const MagneticFieldFunction* magnetic_field)
+    : s_(*s), tp_(*tp), sg_(*sg), magnetic_field_(magnetic_field) {
+  // For an axisymmetric (nZeta == 1) plasma the toroidal direction is not
+  // resolved by the surface grid, so the axis-current filament is replicated
+  // over nvper equally-spaced toroidal angles (matching educational_VMEC's
+  // nvper = 64 for the tokamak); otherwise nvper is the number of field
+  // periods.
+  nvper_ = (s_.nZeta == 1) ? kAxisymmetricToroidalReplication : s_.nfp;
+
+  // nzeta points per each of the nvper toroidal replications,
   // and then one more point to close the loop
-  axisXYZ.resize(3 * (s_.nZeta * s_.nfp + 1));
+  axisXYZ.resize(3 * (s_.nZeta * nvper_ + 1));
 
   // thread-local tangential grid point range
   const int numLocal = tp_.ztMax - tp_.ztMin;
 
   surfaceXYZ.resize(3 * numLocal);
   bCoilsXYZ.resize(3 * numLocal);
+
+  surfaceR.resize(numLocal);
+  surfacePhi.resize(numLocal);
+  surfaceZ.resize(numLocal);
+  for (int kl = tp_.ztMin; kl < tp_.ztMax; ++kl) {
+    surfacePhi[kl - tp_.ztMin] =
+        2.0 * M_PI * (kl % s_.nZeta) / (s_.nfp * s_.nZeta);
+  }
 
   interpBr.resize(numLocal);
   interpBp.resize(numLocal);
@@ -38,15 +54,19 @@ ExternalMagneticField::ExternalMagneticField(const Sizes* s,
 }
 
 // rAxis, zAxis are provided over a single module
-void ExternalMagneticField::update(const std::span<const double> rAxis,
-                                   const std::span<const double> zAxis,
-                                   double netToroidalCurrent) {
+absl::Status ExternalMagneticField::update(const std::span<const double> rAxis,
+                                           const std::span<const double> zAxis,
+                                           double netToroidalCurrent) {
 #ifdef _OPENMP
 #pragma omp barrier
 #endif  // _OPENMP
 
-  mgrid_.interpolate(tp_.ztMin, tp_.ztMax, s_.nZeta, sg_.r1b, sg_.z1b, interpBr,
-                     interpBp, interpBz);
+  surfaceR = sg_.r1b.segment(tp_.ztMin, tp_.ztMax - tp_.ztMin);
+  surfaceZ = sg_.z1b.segment(tp_.ztMin, tp_.ztMax - tp_.ztMin);
+
+  // Not returned here: the barriers below are collective over the team.
+  absl::Status field_status = (*magnetic_field_)(surfaceR, surfacePhi, surfaceZ,
+                                                 interpBr, interpBp, interpBz);
 
 #ifdef _OPENMP
 #pragma omp barrier
@@ -67,6 +87,8 @@ void ExternalMagneticField::update(const std::span<const double> rAxis,
 #ifdef _OPENMP
 #pragma omp barrier
 #endif  // _OPENMP
+
+  return field_status;
 }
 
 // add in contribution from net toroidal current along magnetic axis
@@ -81,23 +103,26 @@ void ExternalMagneticField::AddAxisCurrentFieldAbscab(
     axisXYZ[k * 3 + 2] = zAxis[k];
   }  // k
 
-  // rotate into other modules
-  for (int p = 1; p < s_.nfp; ++p) {
+  // rotate into the other toroidal replications (field periods for a
+  // stellarator; for an axisymmetric plasma, nvper equally-spaced angles that
+  // resolve the otherwise-unsampled toroidal direction)
+  const double omega_per = 2.0 * M_PI / nvper_;
+  for (int p = 1; p < nvper_; ++p) {
+    const double cos_per = std::cos(omega_per * p);
+    const double sin_per = std::sin(omega_per * p);
     for (int k = 0; k < s_.nZeta; ++k) {
       axisXYZ[(p * s_.nZeta + k) * 3 + 0] =
-          sg_.cos_per[p] * axisXYZ[k * 3 + 0] -
-          sg_.sin_per[p] * axisXYZ[k * 3 + 1];
+          cos_per * axisXYZ[k * 3 + 0] - sin_per * axisXYZ[k * 3 + 1];
       axisXYZ[(p * s_.nZeta + k) * 3 + 1] =
-          sg_.sin_per[p] * axisXYZ[k * 3 + 0] +
-          sg_.cos_per[p] * axisXYZ[k * 3 + 1];
+          sin_per * axisXYZ[k * 3 + 0] + cos_per * axisXYZ[k * 3 + 1];
       axisXYZ[(p * s_.nZeta + k) * 3 + 2] = zAxis[k];
     }  // k
-  }  // field periods
+  }  // toroidal replications
 
   // close the loop
-  axisXYZ[s_.nZeta * s_.nfp * 3 + 0] = axisXYZ[0];
-  axisXYZ[s_.nZeta * s_.nfp * 3 + 1] = axisXYZ[1];
-  axisXYZ[s_.nZeta * s_.nfp * 3 + 2] = axisXYZ[2];
+  axisXYZ[s_.nZeta * nvper_ * 3 + 0] = axisXYZ[0];
+  axisXYZ[s_.nZeta * nvper_ * 3 + 1] = axisXYZ[1];
+  axisXYZ[s_.nZeta * nvper_ * 3 + 2] = axisXYZ[2];
 
   // convert points on surface into surfaceXYZ
   // TODO(jons): might be useful to have interface in abscab,
@@ -122,12 +147,11 @@ void ExternalMagneticField::AddAxisCurrentFieldAbscab(
   // since ABSCAB only adds to whatever is in there.
   // If we don't do this, the axis current contributions effectively pile up,
   // iteration after iteration (don't ask how I know about this...).
-  const int numLocal = tp_.ztMax - tp_.ztMin;
-  absl::c_fill_n(bCoilsXYZ, 3 * numLocal, 0);
+  bCoilsXYZ.setZero();
 
   // compute magnetic field due to line current along magnetic axis
   int numProcessors = 1;  // Nestor itself is already parallelized via OpenMP
-  abscab::magneticFieldPolygonFilament(s_.nZeta * s_.nfp + 1, axisXYZ.data(),
+  abscab::magneticFieldPolygonFilament(s_.nZeta * nvper_ + 1, axisXYZ.data(),
                                        axis_current, tp_.ztMax - tp_.ztMin,
                                        surfaceXYZ.data(), bCoilsXYZ.data(),
                                        numProcessors);
@@ -160,23 +184,26 @@ void ExternalMagneticField::AddAxisCurrentFieldSimple(
     axisXYZ[k * 3 + 2] = zAxis[k];
   }  // k
 
-  // rotate into other modules
-  for (int p = 1; p < s_.nfp; ++p) {
+  // rotate into the other toroidal replications (field periods for a
+  // stellarator; for an axisymmetric plasma, nvper equally-spaced angles that
+  // resolve the otherwise-unsampled toroidal direction)
+  const double omega_per = 2.0 * M_PI / nvper_;
+  for (int p = 1; p < nvper_; ++p) {
+    const double cos_per = std::cos(omega_per * p);
+    const double sin_per = std::sin(omega_per * p);
     for (int k = 0; k < s_.nZeta; ++k) {
       axisXYZ[(p * s_.nZeta + k) * 3 + 0] =
-          sg_.cos_per[p] * axisXYZ[k * 3 + 0] -
-          sg_.sin_per[p] * axisXYZ[k * 3 + 1];
+          cos_per * axisXYZ[k * 3 + 0] - sin_per * axisXYZ[k * 3 + 1];
       axisXYZ[(p * s_.nZeta + k) * 3 + 1] =
-          sg_.sin_per[p] * axisXYZ[k * 3 + 0] +
-          sg_.cos_per[p] * axisXYZ[k * 3 + 1];
+          sin_per * axisXYZ[k * 3 + 0] + cos_per * axisXYZ[k * 3 + 1];
       axisXYZ[(p * s_.nZeta + k) * 3 + 2] = zAxis[k];
     }  // k
-  }  // field periods
+  }  // toroidal replications
 
   // close the loop
-  axisXYZ[s_.nZeta * s_.nfp * 3 + 0] = axisXYZ[0];
-  axisXYZ[s_.nZeta * s_.nfp * 3 + 1] = axisXYZ[1];
-  axisXYZ[s_.nZeta * s_.nfp * 3 + 2] = axisXYZ[2];
+  axisXYZ[s_.nZeta * nvper_ * 3 + 0] = axisXYZ[0];
+  axisXYZ[s_.nZeta * nvper_ * 3 + 1] = axisXYZ[1];
+  axisXYZ[s_.nZeta * nvper_ * 3 + 2] = axisXYZ[2];
 
   // convert points on surface into surfaceXYZ
   // TODO(jons): might be useful to have interface in abscab,
@@ -203,15 +230,14 @@ void ExternalMagneticField::AddAxisCurrentFieldSimple(
   // Initialize target storage for axis-current magnetic field to zero.
   // If we don't do this, the axis current contributions effectively pile up,
   // iteration after iteration (don't ask how I know about this...).
-  const int numLocal = tp_.ztMax - tp_.ztMin;
-  absl::c_fill_n(bCoilsXYZ, 3 * numLocal, 0);
+  bCoilsXYZ.setZero();
 
   // 1.0e-7 == mu0/4 pi
   // NOTE: The factor of 2 comes from the Hanson-Hirshman Biot-Savart formula,
   // which is Eqn. (8) in Hanson & Hirshman (2002) [Physics of Plasmas 9, 4410].
   const double magnetic_field_scale = 1.0e-7 * netToroidalCurrent * 2.0;
 
-  for (int source_index = 0; source_index < s_.nZeta * s_.nfp; ++source_index) {
+  for (int source_index = 0; source_index < s_.nZeta * nvper_; ++source_index) {
     const double segment_dx =
         axisXYZ[(source_index + 1) * 3 + 0] - axisXYZ[source_index * 3 + 0];
     const double segment_dy =
@@ -286,6 +312,12 @@ void ExternalMagneticField::AddAxisCurrentFieldSimple(
 // compute bSubU, bSubV: covariant components of external magnetic field
 // and bDotN: normal component of external magnetic field
 void ExternalMagneticField::covariantAndNormalComponents() {
+  // The surface poloidal/toroidal derivative arrays (rub, zub, rvb, zvb) are
+  // stored full-range (offset 0) for lasym and thread-local (offset tp_.ztMin)
+  // for the symmetric case, matching SurfaceGeometry::derivedSurfaceQuantities.
+  // r1b and the normals snr/snv/snz are always thread-local-agnostic /
+  // thread-local respectively, so only the derivative reads need this offset.
+  const int derivOffset = s_.lasym ? 0 : tp_.ztMin;
   for (int kl = tp_.ztMin; kl < tp_.ztMax; ++kl) {
     // add contributions together
     // --> helps in debugging to have them separate until here
@@ -295,9 +327,9 @@ void ExternalMagneticField::covariantAndNormalComponents() {
 
     // covariant components
     bSubU[kl - tp_.ztMin] =
-        fullBr * sg_.rub[kl - tp_.ztMin] + fullBz * sg_.zub[kl - tp_.ztMin];
-    bSubV[kl - tp_.ztMin] = fullBr * sg_.rvb[kl - tp_.ztMin] +
-                            fullBz * sg_.zvb[kl - tp_.ztMin] +
+        fullBr * sg_.rub[kl - derivOffset] + fullBz * sg_.zub[kl - derivOffset];
+    bSubV[kl - tp_.ztMin] = fullBr * sg_.rvb[kl - derivOffset] +
+                            fullBz * sg_.zvb[kl - derivOffset] +
                             fullBp * sg_.r1b[kl];
 
     // normal component

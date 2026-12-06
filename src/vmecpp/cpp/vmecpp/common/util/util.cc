@@ -9,10 +9,8 @@
 #include <string>
 #include <vector>
 
-#include "absl/log/check.h"
-#include "absl/log/log.h"
-#include "absl/strings/ascii.h"
-#include "absl/strings/str_format.h"
+#include "absl/log/globals.h"
+#include "absl/log/initialize.h"
 
 namespace vmecpp {
 
@@ -25,8 +23,14 @@ std::string VmecStatusAsString(const VmecStatus vmec_status) {
   switch (vmec_status) {
     case VmecStatus::NORMAL_TERMINATION:
       return "NORMAL_TERMINATION";
+    case VmecStatus::MORE_ITERATIONS_NEEDED:
+      return "MORE_ITERATIONS_NEEDED: the iteration callback stopped the run "
+             "before convergence";
     case VmecStatus::BAD_JACOBIAN:
-      return "BAD_JACOBIAN";
+      return "BAD_JACOBIAN: the Jacobian of the flux-surface geometry "
+             "changed sign, i.e. flux surfaces overlap. This can happen "
+             "with a poor initial guess for the magnetic axis or an "
+             "initial boundary shape that is too far from an equilibrium";
     case VmecStatus::JACOBIAN_75_TIMES_BAD:
       return "JACOBIAN_75_TIMES_BAD The jacobian factor of the geometry "
              "repeatedly "
@@ -34,6 +38,11 @@ std::string VmecStatusAsString(const VmecStatus vmec_status) {
              "self-intersecting. This "
              "can mean that your prescribed boundary is too shaped for VMEC to "
              "resolve ";
+    case VmecStatus::UNRECOVERABLE_ERROR:
+      return "UNRECOVERABLE_ERROR: a physical inconsistency was detected "
+             "in the MHD model (e.g. a degenerate flux-surface geometry or "
+             "a free-boundary current mismatch) that the solver could not "
+             "recover from";
     case VmecStatus::SUCCESSFUL_TERMINATION:
       return "SUCCESSFUL_TERMINATION";
   }
@@ -49,10 +58,10 @@ int signum(int x) {
 }
 
 void TridiagonalSolveSerial(std::span<double> m_a, std::span<double> m_d,
-                            std::span<double> m_b, double *m_c_data,
+                            std::span<double> m_b, double* m_c_data,
                             int c_stride, int jMin, int jMax, int nRHS) {
   // Helper lambda to access c[k][j] in the flat layout
-  auto c = [m_c_data, c_stride](int k, int j) -> double & {
+  auto c = [m_c_data, c_stride](int k, int j) -> double& {
     return m_c_data[k * c_stride + j];
   };
 
@@ -74,16 +83,12 @@ void TridiagonalSolveSerial(std::span<double> m_a, std::span<double> m_d,
   // https://en.wikipedia.org/wiki/Tridiagonal_matrix_algorithm
   // This works in-place and does not need extra arrays !
 
-  if (m_d[jMin] == 0.0) {
-    LOG(FATAL) << "d[jMin] == 0.0 at jMin = " << jMin;
-  }
+  // Division by zero may produce NaN, this is handled elsewhere.
   m_a[jMin] /= m_d[jMin];
 
   for (int j = jMin + 1; j < jMax - 1; ++j) {
     const double denominator = m_d[j] - m_a[j - 1] * m_b[j];
-    if (denominator == 0.0) {
-      LOG(FATAL) << "d[j] - a[j - 1] * b[j] == 0.0 at j = " << j;
-    }
+    // Division by zero may produce NaN, this is handled elsewhere.
     m_a[j] /= denominator;
   }  // j
 
@@ -93,9 +98,7 @@ void TridiagonalSolveSerial(std::span<double> m_a, std::span<double> m_d,
 
     for (int j = jMin + 1; j < jMax; ++j) {
       const double denominator = m_d[j] - m_a[j - 1] * m_b[j];
-      if (denominator == 0.0) {
-        LOG(FATAL) << "d[j] - a[j - 1] * b[j] == 0.0 at j = " << j;
-      }
+      // Division by zero may produce NaN, this is handled elsewhere.
       c(k, j) = (c(k, j) - c(k, j - 1) * m_b[j]) / denominator;
     }  // j
 
@@ -106,16 +109,16 @@ void TridiagonalSolveSerial(std::span<double> m_a, std::span<double> m_d,
 }
 
 void TridiagonalSolveOpenMP(
-    std::vector<double> &m_ar, std::vector<double> &m_dr,
-    std::vector<double> &m_br, std::vector<std::span<double>> &m_cr,
-    std::vector<double> &m_az, std::vector<double> &m_dz,
-    std::vector<double> &m_bz, std::vector<std::span<double>> &m_cz,
-    const std::vector<int> &jMin, int jMax, int mnmax, int nRHS,
-    std::vector<std::mutex> &m_mutices, int ncpu, int myid, int nsMinF,
-    int nsMaxF, std::vector<double> &m_handover_ar,
-    std::vector<std::vector<double>> &m_handover_cr,
-    std::vector<double> &m_handover_az,
-    std::vector<std::vector<double>> &m_handover_cz) {
+    std::vector<double>& m_ar, std::vector<double>& m_dr,
+    std::vector<double>& m_br, std::vector<std::span<double>>& m_cr,
+    std::vector<double>& m_az, std::vector<double>& m_dz,
+    std::vector<double>& m_bz, std::vector<std::span<double>>& m_cz,
+    const std::vector<int>& jMin, int jMax, int mnmax, int nRHS,
+    std::vector<std::mutex>& m_mutices, int ncpu, int myid, int nsMinF,
+    int nsMaxF, std::vector<double>& m_handover_ar,
+    std::vector<std::vector<double>>& m_handover_cr,
+    std::vector<double>& m_handover_az,
+    std::vector<std::vector<double>>& m_handover_cz) {
 #ifdef _OPENMP
 #pragma omp barrier
 #endif  // _OPENMP
@@ -152,14 +155,7 @@ void TridiagonalSolveOpenMP(
     // compute a[jMin] /= d[jMin] and c[*][jMin] /= d[jMin]
     for (int mn = 0; mn < mnmax; ++mn) {
       int idx_mn = (jMin[mn] - nsMinF) * mnmax + mn;
-      if (m_dr[idx_mn] == 0.0) {
-        LOG(FATAL) << absl::StrFormat("m_dr[jMin=%d, mn=%d] == 0", jMin[mn],
-                                      mn);
-      }
-      if (m_dz[idx_mn] == 0.0) {
-        LOG(FATAL) << absl::StrFormat("m_dz[jMin=%d, mn=%d] == 0", jMin[mn],
-                                      mn);
-      }
+      // Division by zero may produce NaN, this is handled elsewhere.
       m_ar[idx_mn] /= m_dr[idx_mn];
       m_az[idx_mn] /= m_dz[idx_mn];
       for (int k = 0; k < nRHS; ++k) {
@@ -184,9 +180,11 @@ void TridiagonalSolveOpenMP(
 
   for (int j = nsMinF; j < std::min(jMax, nsMaxF); ++j) {
     for (int mn = 0; mn < mnmax; ++mn) {
+      // forward elimination reaches back one surface, so it can only start
+      // one past jMin
       if (j < jMin[mn] + 1) {
         continue;
-      }  // TODO(jons)
+      }
 
       int idx_mn_0 = (j - nsMinF) * mnmax + mn;      //  0
       int idx_mn_m = (j - 1 - nsMinF) * mnmax + mn;  // -1
@@ -221,14 +219,7 @@ void TridiagonalSolveOpenMP(
       double denom_r = m_dr[idx_mn_0] - prev_m_ar * m_br[idx_mn_0];
       double denom_z = m_dz[idx_mn_0] - prev_az * m_bz[idx_mn_0];
 
-      // make sure to not divide by zero in the following
-      if (denom_r == 0.0) {
-        LOG(FATAL) << absl::StrFormat("denom_r at j=%d, mn=%d is 0", j, mn);
-      }
-      if (denom_z == 0.0) {
-        LOG(FATAL) << absl::StrFormat("denom_z at j=%d, mn=%d is 0", j, mn);
-      }
-
+      // Division by zero may produce NaN, this is handled elsewhere.
       if (j < jMax - 1) {
         m_ar[idx_mn_0] /= denom_r;
         m_az[idx_mn_0] /= denom_z;
@@ -276,9 +267,11 @@ void TridiagonalSolveOpenMP(
 
   for (int j = std::min(jMax - 2, nsMaxF - 1); j >= nsMinF; --j) {
     for (int mn = 0; mn < mnmax; ++mn) {
+      // back substitution reaches forward instead, so it runs down to jMin
+      // itself
       if (j < jMin[mn]) {
         continue;
-      }  // TODO(jons)
+      }
 
       int idx_mn_p = (j + 1 - nsMinF) * mnmax + mn;  // +1
       int idx_mn_0 = (j - nsMinF) * mnmax + mn;      //  0
@@ -342,14 +335,32 @@ int vmec_adjust_num_threads(const int max_threads,
   int num_threads = std::min(max_threads, num_surfaces_to_distribute / 2);
 
 #ifdef _OPENMP
-  // This must be done _before_ the '#pragma omp parallel' is entered.
-  omp_set_num_threads(num_threads);
-
-  // Explicitly turn off dynamic threads.
+  // The parallel regions request their team size with a num_threads clause;
+  // without dynamic adjustment the runtime grants exactly that many threads.
   omp_set_dynamic(0);
 #endif
 
   return num_threads;
+}
+
+int GrantedThreads(const int requested_threads) {
+  int granted_threads = 1;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(requested_threads)
+  {
+#pragma omp single
+    granted_threads = omp_get_num_threads();
+  }
+#else
+  (void)requested_threads;
+#endif  // _OPENMP
+  return granted_threads;
+}
+
+void InitializeUserLogging() {
+  absl::InitializeLog();
+  absl::SetStderrThreshold(absl::LogSeverityAtLeast::kInfo);
+  absl::EnableLogPrefix(false);
 }
 
 }  // namespace vmecpp

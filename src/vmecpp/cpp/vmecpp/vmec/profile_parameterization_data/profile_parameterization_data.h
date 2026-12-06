@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace vmecpp {
 
@@ -26,15 +27,23 @@ class ProfileParameterizationData {
  public:
   ProfileParameterizationData(const std::string& name, bool allowedForPres,
                               bool allowedForCurr, bool allowedForIota,
-                              bool needsSplineData);
+                              int minimumSplinePoints, int minimumCoefficients);
 
-  const std::string& Name();
+  const std::string& Name() const;
+  // Number of knots the evaluator needs; 0 for a parameterization that takes
+  // polynomial coefficients instead.
+  int MinimumSplinePoints() const;
   bool NeedsSplineData() const;
-  AllowedFor IsAllowedFor();
+  // Number of coefficients the closed-form evaluator needs before it can
+  // form its ratios; 0 for the families that read a missing coefficient as
+  // zero.
+  int MinimumCoefficients() const;
+  AllowedFor IsAllowedFor() const;
 
  private:
   const std::string name_;
-  bool needsSplineData_;
+  int minimumSplinePoints_;
+  int minimumCoefficients_;
   AllowedFor allowedFor_;
 };
 
@@ -63,6 +72,17 @@ enum class ProfileParameterization : std::uint8_t {
   SUM_COSSQ_SQRTS = 21,
   SUM_COSSQ_S_FREE = 22
 };
+
+// All known parameterizations, indexed by ProfileParameterization.
+const std::vector<ProfileParameterizationData>& AllProfileParameterizations();
+
+// The entry carrying `name`, or nullptr if no parameterization has that name.
+const ProfileParameterizationData* FindProfileParameterization(
+    const std::string& name);
+
+// Whether `name` is a known parameterization that may be used for `type`.
+bool IsProfileParameterizationAllowedFor(const std::string& name,
+                                         ProfileType type);
 
 }  // namespace vmecpp
 

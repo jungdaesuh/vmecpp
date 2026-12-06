@@ -79,12 +79,28 @@ class VmecINDATA {
   // ..., ntor-1, ntor
   int ntor;
 
+  // Optional reduced resolution for the geometry (R, Z). When in [1, mpol) /
+  // [0, ntor), R and Z modes above it are held fixed while lambda keeps the
+  // full mpol/ntor resolution. < 0 (or >= mpol/ntor) means "use mpol/ntor",
+  // i.e. geometry and lambda share resolution as before.
+  int mpol_geometry;
+  int ntor_geometry;
+
+  // Optional larger Fourier cutoffs for the vacuum potential of a
+  // free-boundary run. NESTOR expands the potential to (mpol, ntor) like
+  // the plasma, which limits the vacuum field on helically excursing
+  // boundaries; a value above mpol / ntor raises the potential's cutoff
+  // alone, with nzeta at least 2 * vacuum_ntor + 4. 0 (default) means
+  // "use mpol / ntor".
+  int vacuum_mpol;
+  int vacuum_ntor;
+
   // number of poloidal grid points; if odd: is rounded to next smaller even
   // number
   int ntheta;
 
-  // number of toroidal grid points; must match nzeta of mgrid file if using
-  // free-boundary
+  // number of toroidal grid points, raised to 2 * ntor + 4 when smaller; the
+  // mgrid file must carry the resulting number if using free-boundary
   int nzeta;
 
   // ---------------------------------
@@ -184,6 +200,11 @@ class VmecINDATA {
   // number of iterations between full vacuum calculations
   int nvacskip;
 
+  // sign of the Jacobian of the (s, theta, zeta) coordinates: -1 for the
+  // left-handed system of Fortran VMEC, +1 for a right-handed one; the input
+  // boundary is flipped in theta to match it
+  int signgs;
+
   // indicates which method to use
   // for the free-boundary force contribution
   FreeBoundaryMethod free_boundary_method;
@@ -207,14 +228,57 @@ class VmecINDATA {
   // balance
   bool lforbal;
 
+  // Scale of the lambda preconditioner, which multiplies the inverse of the
+  // diagonal lambda stiffness. 1.0 applies the undamped inverse, values below
+  // 1.0 damp the lambda step and values above 1.0 accelerate it; the default
+  // 0.5 is the damping of VMEC 8.52.
+  double lambda_preconditioner_scale;
+
+  // Stiffness floor of the radial checkerboard (odd-even) mode of the m = 0
+  // lambda, as a fraction of a smooth mode's: the m = 0 lambda preconditioner
+  // is the tridiagonal radial block M + floor diag(faclam). Negative keeps the
+  // diagonal one of VMEC 8.52.
+  double lambda_precondition_checkerboard_terms;
+
+  // If true, re-compute the full-grid covariant B_s by solving the radial
+  // force balance equation
+  //   bsupu * d(B_s)/du + bsupv * d(B_s)/dv = brho
+  // in spectral space at every interior surface (lbsubs flag in Fortran VMEC).
+  // The default (false) keeps B_s as the linear half->full interpolation of
+  // the metric-element B_s plus the axis/edge extrapolation. Affects the
+  // jxbout diagnostic and the bsubsmn{s,c} coefficients in the wout file; the
+  // equilibrium iteration is unchanged.
+  bool lbsubs;
+
+  // If true, restart backups hold the state of the last force evaluation; if
+  // false, they hold the advanced state, as in educational_VMEC.
+  bool backup_evaluated_state;
+
+  // If true, the m=1 gauge of R and Z is set from the boundary at the start of
+  // every multigrid step and its force is zeroed in every iteration; if false,
+  // its force is zeroed only in the first iteration of a multigrid step and
+  // while fsqz < 1e-6, as in VMEC 8.52.
+  bool always_fix_m1_gauge;
+
   // allows to switch between VMEC 8.52 and PARVMEC iteration style
   // default: VMEC 8.52 (Golden Reference for V&V, and what educational_VMEC is
   // based on)
   IterationStyle iteration_style;
 
-  // If true, return the outputs even if VMEC++ did not converge.
-  // Otherwise (default = false), an absl::InternalError will be returned.
+  // If true, return a wout even if VMEC++ did not converge.
+  // Intended for debugging convergence issues only: the
+  // returned quantities are computed from whatever internal state the solver
+  // was in when it gave up, and can be arbitrarily unphysical.
   bool return_outputs_even_if_not_converged;
+
+  // Abandon the whole multigrid sequence when a step ends with any residual
+  // still above fgiveup times its tolerance, rather than carrying a state that
+  // far out onto a finer grid. Off by default.
+  bool lgiveup;
+
+  // Multiple of ftol_array a step's residuals must be under for the sequence to
+  // continue when lgiveup is set.
+  double fgiveup;
 
   // ---------------------------------
   // initial guess for magnetic axis

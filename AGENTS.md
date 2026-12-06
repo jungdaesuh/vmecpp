@@ -1,20 +1,15 @@
 # AGENTS.md
 
-This file provides guidance to AI agents (Claude Code, GitHub Copilot, etc.) when working with code in this repository.
-
 ## Development Commands
 
 ### Building and Installation
 ```bash
-# Build C++ core with CMake
-cmake -B build
-cmake --build build --parallel
-
 # Install as editable Python package (rebuilds C++ automatically on changes)
 pip install -e .
 
-# Install from source
-pip install git+https://github.com/proximafusion/vmecpp
+# Build C++ core with CMake manually
+cmake -B build
+cmake --build build --parallel
 ```
 
 ### Testing
@@ -24,21 +19,13 @@ pytest
 
 # Run specific test file
 pytest tests/test_simsopt_compat.py
-
-# Run C++ tests (requires separate repo)
-# See: https://github.com/proximafusion/vmecpp_large_cpp_tests
 ```
 
 ### Code Quality
 ```bash
-# Lint and format code
 ruff check
 ruff format
-
-# Type checking
 pyright
-
-# Pre-commit checks (runs automatically on commit)
 pre-commit run --all-files
 ```
 
@@ -70,7 +57,7 @@ VMEC++ is a modern C++ reimplementation of the VMEC magnetohydrodynamic equilibr
 
 ### Core Components
 
-**C++ Computational Engine** (`src/vmecpp/cpp/vmecpp/`):
+**C++ Core Computations** (`src/vmecpp/cpp/vmecpp/`):
 - **VMEC Solver** (`vmec/vmec/`): Main iterative equilibrium solver using multigrid methods
 - **Ideal MHD Model** (`vmec/ideal_mhd_model/`): Physics equations and force calculations
 - **Fourier Transforms** (`common/fourier_basis_fast_*`): Fast transforms for spectral decomposition
@@ -84,9 +71,9 @@ VMEC++ is a modern C++ reimplementation of the VMEC magnetohydrodynamic equilibr
 - **Free Boundary Support**: External magnetic field handling
 
 **Python-C++ Bridge** (`src/vmecpp/cpp/vmecpp/vmec/pybind11/`):
-- Automatic NumPy ↔ Eigen conversion
+- Automatic NumPy <-> Eigen conversion
 - Exception translation from C++ to Python
-- Memory-efficient data sharing
+- In-Memory data sharing
 
 **SIMSOPT Compatibility** (`src/vmecpp/simsopt_compat.py`):
 - Drop-in replacement for SIMSOPT's Vmec class
@@ -95,9 +82,9 @@ VMEC++ is a modern C++ reimplementation of the VMEC magnetohydrodynamic equilibr
 
 ### Data Flow
 
-1. **Input**: JSON (VMEC++) or INDATA (Fortran) formats → VmecInput validation → C++ VmecINDATA
-2. **Computation**: Multigrid setup → Fourier decomposition → Force balance iteration → Convergence
-3. **Output**: C++ results → Python data structures → Multiple formats (HDF5, NetCDF, JSON)
+1. **Input**: JSON (VMEC++) or INDATA (Fortran) formats -> VmecInput validation -> C++ VmecINDATA
+2. **Computation**: Multigrid setup -> Fourier decomposition -> Force balance iteration -> Convergence
+3. **Output**: C++ results -> Python data structures -> Multiple formats (HDF5, NetCDF, JSON)
 
 ### Key Features
 
@@ -130,43 +117,66 @@ VMEC++ is a modern C++ reimplementation of the VMEC magnetohydrodynamic equilibr
 
 **Pre-commit Validation**:
 - All C++ code must pass `clang-format` (Google style)
-- Must pass `readability-identifier-naming` checks
-- Must pass `modernize-avoid-c-arrays` checks
 - Files must end with newline (`end-of-file-fixer`)
 
-### Python Code
+**clang-tidy Review** (pull requests that change `.h` or `.cc` files under `src/vmecpp/cpp/vmecpp/`, tests and benchmarks excluded; any finding fails the check):
+- Must pass `readability-identifier-naming` checks
+- Must pass `modernize-avoid-c-arrays` checks
 
-- **Style**: Follows `ruff` linting and formatting with line length 88
-- **Type Checking**: Must pass `pyright` type validation
-- **Documentation**: Use `docformatter` for consistent docstring formatting
+**Incremental development**: Make small, focused changes that can be validated independently
 
-### Development Workflow
+## Contribution Principles
 
-1. **Before making C++ changes**:
-   ```bash
-   cd src/vmecpp/cpp
-   bazel build //...  # Ensure current code builds
-   ```
+**Scope**:
+- VMEC++ is an ideal-MHD equilibrium solver with minimal dependencies; optimization, coordinate transforms, profile self-consistency and stability diagnostics belong in downstream libraries or examples
+- Build on the public API where possible; functionality that can live outside the solver does not go inside it
+- Propose a new numerical method with measurements: iteration counts, runtime share, behavior across a range of configurations, and the failure modes it resolves
+- Reuse validated components before writing new ones
 
-2. **After making changes**:
-   ```bash
-   # Run pre-commit checks
-   pre-commit run --files path/to/modified/files
+**Validation**:
+- VMEC++ reproduces VMEC 8.52; the reference files are educational_VMEC output, which reports `version_ = 8.52`; VMEC++ writes the full-grid `bsubsmns` of PARVMEC instead of the half-grid one; PARVMEC 10.0 differs in documented conventions such as the `chipf` endpoints
+- Keep historical behavior for compatibility; fix a confirmed bug of the original and mark the deviation in the tests
+- Fix a Fortran-side bug in educational_VMEC first, with a test that fails before and passes after, then regenerate the reference files
+- A symmetric equilibrium run through the asymmetric code paths must reproduce the symmetric result to machine precision (`tests/test_lasym.py`)
+- Match tolerances to the numerics; compare Fourier coefficients directly, a scalar such as the volume is not a physics check
+- Keep the existing tolerances through a refactoring; compare results that should agree at tight tolerances
+- Validate changes to the iteration on the force-residual progression, not on the converged state
+- Axisymmetric cases alone do not establish correctness; include asymmetric, three-dimensional and high-beta cases.
 
-   # Build and test
-   bazel build //...
-   bazel test //vmecpp/...
-   ```
+**Tests**:
+- Turn derived invariants into unit tests
+- Keep coverage proportionate; simple, already verified logic is not tested separately
+- Put shared setup in pytest fixtures and compare arrays with `np.testing.assert_allclose`
+- Keep tests free of `__main__` blocks, `ImportError` fallbacks and guards for required dependencies such as simsopt
+- Do not assert timings in tests; track performance in the benchmark suite
 
-3. **Incremental development**: Make small, focused changes that can be validated independently
+**Code**:
+- Use Eigen types where the file uses Eigen; keep fixed-size locals on the stack
+- Reuse existing logic rather than duplicating it
+- Add no guards for constructed edge cases or for conditions handled elsewhere
 
-## File Structure Guidelines
+**Comments**:
+- Describe the code as it is, briefly; history and rationale go in the pull request description
+- Keep a TODO or explanatory comment unless the change resolves it
+- Explain a constant by its physical or numerical meaning, not by its origin in Fortran VMEC
 
-- **C++ core**: `src/vmecpp/cpp/vmecpp/` - Physics computations, numerical algorithms
-- **Python API**: `src/vmecpp/` - High-level interface, data models
-- **Tests**: `tests/` - Python tests, `tests/cpp/` - C++ integration tests
-- **Examples**: `examples/` - Usage examples, sample input files in `examples/data/`
-- **Build artifacts**: `build/` (CMake), `dist/` (Python wheels)
+**Prose**:
+- Comments and pull request descriptions do not pre-empt objections; they state what is and stop
+- Comments carry the change or the measurement, without praise, deference, or defensive justification
+- Comments and docstrings end each sentence at its fact: no trailing clause, appositive or aside
+- Pull request descriptions and review replies open with the content, with no pleasantries, acknowledgements or other social filler
+- They are concise: each point is made once, in the fewest words that carry it
+
+**Configuration and errors**:
+- Toggle features through fields of `VmecInput`, not environment variables
+- Warn on transient conditions; error on a result that would be wrong at convergence (the zero-crash policy at the level of a single check)
+
+**Process**:
+- One concern per pull request; unrelated changes, including CI, go separately
+- Address review comments before merge
+- Back performance claims with local measurements; the benchmark job is part of review
+- Put benchmark results and experiment write-ups in the pull request description, not the repository; `docs/` holds long-lived user documentation, and large binary files go in Git LFS
+- When an issue already has linked work, state why a different approach is taken
 
 ## Physics Domain Knowledge
 
@@ -191,6 +201,12 @@ VMEC++ uses **two different Fourier representations**:
 - `bsupv_`: B^\zeta contravariant magnetic field component
 - `iotaf_`: Rotational transform on full grid
 - `presf_`: Pressure on full grid
+
+**Localized domain docs**: deeper notes on the solver control flow live next to the code:
+- `src/vmecpp/cpp/vmecpp/vmec/vmec/AGENTS.md` -- multigrid iteration, descent algorithm,
+  restart/hot-restart logic, convergence.
+- `src/vmecpp/cpp/vmecpp/vmec/ideal_mhd_model/AGENTS.md` -- staggered full/half radial grid,
+  the forward/inverse DFT/FFT and de-alias hot kernels, post-processing boundary.
 
 ## Development Notes
 
@@ -237,7 +253,7 @@ vmec = vmecpp.simsopt_compat.Vmec("input.w7x")
 # Use in SIMSOPT optimization workflows
 ```
 
-## Agent-Specific Guidelines
+## Naming and Conventions
 
 **For Code Changes**:
 1. **MANDATORY: Always check compliance with VMECPP_NAMING_GUIDE.md before proposing ANY changes**
@@ -246,20 +262,12 @@ vmec = vmecpp.simsopt_compat.Vmec("input.w7x")
    - Check function parameter conventions (`m_` prefix for mutable parameters)
    - Validate against Google C++ Style Guide adaptations
 2. **MANDATORY: Only use ASCII characters in ALL changes**
-   - Never use Unicode, special symbols, or non-ASCII characters in code
-   - Never use Unicode, special symbols, or non-ASCII characters in comments
-   - Never use Unicode, special symbols, or non-ASCII characters in documentation
+   - Never use Unicode, special symbols, or non-ASCII characters in code,comments or documentation
    - Use LaTeX notation for mathematics (e.g., `\nabla p`, `\sum_{m,n}`, `\lambda`)
-   - Replace any non-ASCII characters with proper ASCII equivalents
 3. Always validate changes with pre-commit hooks before suggesting commits
 4. Use incremental development approach (small, testable changes)
 5. Respect the physics domain knowledge embedded in variable names
 6. Follow the naming guide strictly for new code
-
-**For Code Analysis**:
-1. Use Task tool for broad searches across the codebase
-2. Use Grep/Glob for targeted searches when you know specific patterns
-3. Read existing files to understand patterns before proposing changes
 
 **For Testing**:
 1. Always build and test C++ changes: `bazel build //... && bazel test //vmecpp/...`

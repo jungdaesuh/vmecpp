@@ -29,9 +29,11 @@ cc_test(
     ],
     deps = [
         ":makegrid_lib",
+        "@abseil-cpp//absl/status:status",
         "@googletest//:gtest_main",
         "//util/file_io",
         "//util/netcdf_io",
         "//util/testing:numerical_comparison_lib",
     ],
+    size = "small",
 )
