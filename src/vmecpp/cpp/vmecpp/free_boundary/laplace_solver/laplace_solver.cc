@@ -6,11 +6,116 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "absl/log/check.h"
 
+#ifdef VMECPP_USE_LAPACK
+#if defined(__unix__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
+
+extern "C" {
+void dgetrf_(const int* m, const int* n, double* a, const int* lda, int* ipiv,
+             int* info);
+void dgetrs_(const char* trans, const int* n, const int* nrhs, const double* a,
+             const int* lda, const int* ipiv, double* b, const int* ldb,
+             int* info);
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((weak)) void openblas_set_num_threads(int num_threads);
+__attribute__((weak)) int openblas_get_num_threads();
+#endif
+}
+#endif
+
 namespace vmecpp {
+
+struct LaplaceTeamState {
+  std::vector<LaplaceSolver*> solvers;
+#ifdef VMECPP_USE_LAPACK
+  std::vector<double> lu_matrix;
+  std::vector<int> ipiv;
+  int lu_dim = 0;
+#endif
+  // Lazily sized on the legacy staged BuildMatrix() path when the caller
+  // supplies a compact reduce_slots_ span sized only for the fused path.
+  Eigen::VectorXd legacy_matrix_reduce_slots;
+};
+
+namespace {
+
+std::mutex g_team_mutex;
+std::unordered_map<const void*, std::weak_ptr<LaplaceTeamState>> g_teams;
+
+#ifdef VMECPP_USE_LAPACK
+using SetNumThreadsFn = void (*)(int);
+using GetNumThreadsFn = int (*)();
+
+std::mutex g_openblas_threads_mutex;
+
+SetNumThreadsFn ResolveOpenBlasSetNumThreads() {
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+  if (openblas_set_num_threads != nullptr) {
+    return &openblas_set_num_threads;
+  }
+#endif
+#if defined(__unix__) || defined(__APPLE__)
+  return reinterpret_cast<SetNumThreadsFn>(
+      dlsym(RTLD_DEFAULT, "openblas_set_num_threads"));
+#else
+  return nullptr;
+#endif
+}
+
+GetNumThreadsFn ResolveOpenBlasGetNumThreads() {
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+  if (openblas_get_num_threads != nullptr) {
+    return &openblas_get_num_threads;
+  }
+#endif
+#if defined(__unix__) || defined(__APPLE__)
+  return reinterpret_cast<GetNumThreadsFn>(
+      dlsym(RTLD_DEFAULT, "openblas_get_num_threads"));
+#else
+  return nullptr;
+#endif
+}
+
+// Raises OpenBLAS' thread count only while this object is alive. The guard
+// serializes process-wide OpenBLAS thread-count adjustments across threads and
+// restores the caller's previous thread count on exit, so control never returns
+// to an OpenMP loop with an oversubscribed BLAS pool.
+class OpenBlasThreadGuard {
+ public:
+  explicit OpenBlasThreadGuard(int num_threads)
+      : lock_(g_openblas_threads_mutex) {
+    set_fn_ = ResolveOpenBlasSetNumThreads();
+    get_fn_ = ResolveOpenBlasGetNumThreads();
+    if (set_fn_ != nullptr) {
+      prev_threads_ = (get_fn_ != nullptr) ? std::max(1, get_fn_()) : 1;
+      set_fn_(std::max(1, num_threads));
+    }
+  }
+  ~OpenBlasThreadGuard() {
+    if (set_fn_ != nullptr) {
+      set_fn_(prev_threads_);
+    }
+  }
+  OpenBlasThreadGuard(const OpenBlasThreadGuard&) = delete;
+  OpenBlasThreadGuard& operator=(const OpenBlasThreadGuard&) = delete;
+
+ private:
+  std::unique_lock<std::mutex> lock_;
+  SetNumThreadsFn set_fn_ = nullptr;
+  GetNumThreadsFn get_fn_ = nullptr;
+  int prev_threads_ = 1;
+};
+#endif
+
+}  // namespace
 
 LaplaceSolver::LaplaceSolver(
     const Sizes* s, const FourierBasisFastToroidal* fb,
@@ -26,83 +131,59 @@ LaplaceSolver::LaplaceSolver(
       matrixShare(matrixShare),
       lu_decomposition_(lu_decomposition),
       bvecShare(bvecShare),
-      reduce_slots_(reduce_slots) {
-  // thread-local tangential grid point range
+      reduce_slots_(reduce_slots),
+      thread_id_(tp_.get_thread_id()) {
   numLocal = tp_.ztMax - tp_.ztMin;
 
-  grpOdd.resize(s_.nThetaReduced * s_.nZeta);
-  grpOdd.setZero();
-  if (s_.lasym) {
-    grpEvn.resize(s_.nThetaReduced * s_.nZeta);
-    grpEvn.setZero();
-  }
-
   const int mnpd = (2 * nf + 1) * (mf + 1);
-  grpmn_sin.resize(mnpd * numLocal);
-  grpmn_sin.setZero();
-  if (s_.lasym) {
-    grpmn_cos.resize(mnpd * numLocal);
-    grpmn_cos.setZero();
-  }
+  const int mnpd_dim = s_.lasym ? 2 * mnpd : mnpd;
 
-  gstore_symm.resize(s_.nThetaReduced * s_.nZeta);
-  gstore_symm.setZero();
+  // Small per-thread arrays that the fused path needs every iteration.
+  gstore_symm.setZero(s_.nThetaReduced * s_.nZeta);
+  if (s_.lasym) {
+    gstore_asym.setZero(s_.nThetaReduced * s_.nZeta);
+  }
 
   const int size_b = s_.nThetaReduced * (2 * nf + 1);
-  bcos.resize(size_b);
-  bcos.setZero();
-  bsin.resize(size_b);
-  bsin.setZero();
-
-  const int size_a_temp = (mf + 1) * (2 * nf + 1) * (2 * nf + 1) * s_.nThetaEff;
-  actemp.resize(size_a_temp);
-  actemp.setZero();
-  astemp.resize(size_a_temp);
-  astemp.setZero();
-
-  bvec_sin.resize(mnpd);
-  bvec_sin.setZero();
-  amat_sin_sin.resize(mnpd * mnpd);
-  amat_sin_sin.setZero();
-
+  bcos.setZero(size_b);
+  bsin.setZero(size_b);
   if (s_.lasym) {
-    gstore_asym.resize(s_.nThetaReduced * s_.nZeta);
-    gstore_asym.setZero();
-
-    bcos_asym.resize(size_b);
-    bcos_asym.setZero();
-    bsin_asym.resize(size_b);
-    bsin_asym.setZero();
-
-    actemp_cos.resize(size_a_temp);
-    actemp_cos.setZero();
-    astemp_cos.resize(size_a_temp);
-    astemp_cos.setZero();
-
-    bvec_cos.resize(mnpd);
-    bvec_cos.setZero();
-    amat_sin_cos.resize(mnpd * mnpd);
-    amat_sin_cos.setZero();
-    amat_cos_sin.resize(mnpd * mnpd);
-    amat_cos_sin.setZero();
-    amat_cos_cos.resize(mnpd * mnpd);
-    amat_cos_cos.setZero();
+    bcos_asym.setZero(size_b);
+    bsin_asym.setZero(size_b);
   }
 
-  // Pre-compute scaled Fourier basis matrices for efficient matrix operations
-  // cosnv_scaled[n, k] = cosnv[n * nZeta + k] / nscale[n]
+  bvec_sin.setZero(mnpd);
+  if (s_.lasym) {
+    bvec_cos.setZero(mnpd);
+  }
+
+  src_result_.setZero(mf + 1);
+  src_bcos_mat_.setZero(nf + 1, s_.nThetaReduced);
+  src_bsin_mat_.setZero(nf + 1, s_.nThetaReduced);
+  if (s_.lasym) {
+    src_bcos_mat_asym_.setZero(nf + 1, s_.nThetaReduced);
+    src_bsin_mat_asym_.setZero(nf + 1, s_.nThetaReduced);
+  }
+  solution_.setZero(mnpd_dim);
+
+  // Pre-compute scaled Fourier basis matrices for efficient matrix operations.
   cosnv_scaled.resize(nf + 1, s_.nZeta);
   sinnv_scaled.resize(nf + 1, s_.nZeta);
+  cosnv_scaled_t_.resize(s_.nZeta, nf + 1);
+  sinnv_scaled_t_.resize(s_.nZeta, nf + 1);
   for (int n = 0; n < nf + 1; ++n) {
     const double scale = 1.0 / fb_.nscale[n];
     for (int k = 0; k < s_.nZeta; ++k) {
       const int idx_nk = n * s_.nZeta + k;
-      cosnv_scaled(n, k) = fb_.cosnv[idx_nk] * scale;
-      sinnv_scaled(n, k) = fb_.sinnv[idx_nk] * scale;
+      const double cv = fb_.cosnv[idx_nk] * scale;
+      const double sv = fb_.sinnv[idx_nk] * scale;
+      cosnv_scaled(n, k) = cv;
+      sinnv_scaled(n, k) = sv;
+      cosnv_scaled_t_(k, n) = cv;
+      sinnv_scaled_t_(k, n) = sv;
     }
   }
 
-  // cosmui_scaled[l, m] = cosmui[l * (mnyq2+1) + m] / mscale[m]
   cosmui_scaled.resize(s_.nThetaReduced, mf + 1);
   sinmui_scaled.resize(s_.nThetaReduced, mf + 1);
   for (int l = 0; l < s_.nThetaReduced; ++l) {
@@ -113,18 +194,435 @@ LaplaceSolver::LaplaceSolver(
       sinmui_scaled(l, m) = fb_.sinmui[idx_lm] * scale;
     }
   }
+
+  // Owned poloidal rows.
+  if (numLocal > 0) {
+    l_min_ = tp_.ztMin / s_.nZeta;
+    l_max_ = (tp_.ztMax - 1) / s_.nZeta;
+    num_l_owned_ = l_max_ - l_min_ + 1;
+  }
+
+  // Full-range poloidal projection weights. For lasym, the sin-observation
+  // takes the odd fold of actemp and the even fold of astemp; the
+  // cos-observation takes the complementary folds.
+  const int weight_rows = s_.lasym ? s_.nThetaEven : s_.nThetaReduced;
+  w_sin_odd_.setZero(weight_rows, mf + 1);
+  w_cos_even_.setZero(weight_rows, mf + 1);
+  if (!s_.lasym) {
+    w_sin_odd_ = sinmui_scaled;
+    w_cos_even_ = cosmui_scaled;
+  } else {
+    for (int l = 0; l < s_.nThetaReduced; ++l) {
+      const int rl = (s_.nThetaEven - l) % s_.nThetaEven;
+      if (rl == l) {
+        w_sin_odd_.row(l).setZero();
+        w_cos_even_.row(l) = cosmui_scaled.row(l);
+      } else {
+        w_sin_odd_.row(l) = 0.5 * sinmui_scaled.row(l);
+        w_sin_odd_.row(rl) = -0.5 * sinmui_scaled.row(l);
+        w_cos_even_.row(l) = 0.5 * cosmui_scaled.row(l);
+        w_cos_even_.row(rl) = 0.5 * cosmui_scaled.row(l);
+      }
+    }
+  }
+
+  // Fused-path scratch.
+  kernel_odd_.setZero(s_.nThetaReduced, s_.nZeta);
+  if (s_.lasym) {
+    kernel_even_.setZero(s_.nThetaReduced, s_.nZeta);
+  }
+  g1_mat_.setZero(s_.nThetaReduced, nf + 1);
+  g2_mat_.setZero(s_.nThetaReduced, nf + 1);
+  gc_mat_.setZero(mf + 1, nf + 1);
+  gs_mat_.setZero(mf + 1, nf + 1);
+
+  grpmn_sin_row_l_.setZero(mnpd, s_.nZeta);
+  if (s_.lasym) {
+    grpmn_cos_row_l_.setZero(mnpd, s_.nZeta);
+  }
+
+  ac_owned_.resize(num_l_owned_);
+  as_owned_.resize(num_l_owned_);
+  if (s_.lasym) {
+    ac_cos_owned_.resize(num_l_owned_);
+    as_cos_owned_.resize(num_l_owned_);
+  }
+  for (int l_local = 0; l_local < num_l_owned_; ++l_local) {
+    ac_owned_[l_local].setZero(mnpd, nf + 1);
+    as_owned_[l_local].setZero(mnpd, nf + 1);
+    if (s_.lasym) {
+      ac_cos_owned_[l_local].setZero(mnpd, nf + 1);
+      as_cos_owned_[l_local].setZero(mnpd, nf + 1);
+    }
+  }
+
+  // Row partition of the assembled matrix, aligned to 8-double cache-line
+  // blocks and balanced across the team like TangentialPartitioning.
+  const int num_blocks = (mnpd + 7) / 8;
+  const int num_threads = tp_.get_num_threads();
+  const int thread_id = tp_.get_thread_id();
+  const int per_thread = num_blocks / num_threads;
+  const int remainder = num_blocks % num_threads;
+  const int block_start =
+      thread_id * per_thread + std::min(thread_id, remainder);
+  const int block_end =
+      block_start + per_thread + (thread_id < remainder ? 1 : 0);
+  row_start_ = std::min(mnpd, block_start * 8);
+  row_end_ = std::min(mnpd, block_end * 8);
+  n_rows_ = row_end_ - row_start_;
+
+  ac_n_.setZero(n_rows_, s_.nThetaEff);
+  as_n_.setZero(n_rows_, s_.nThetaEff);
+  p_sc_.setZero(n_rows_, mf + 1);
+  p_cs_.setZero(n_rows_, mf + 1);
+  if (s_.lasym) {
+    p_cc_.setZero(n_rows_, mf + 1);
+    p_ss_.setZero(n_rows_, mf + 1);
+  }
+
+  // Shared team state, keyed by the LU object shared by all vacuum threads.
+  team_key_ = static_cast<const void*>(lu_decomposition_);
+  {
+    std::lock_guard<std::mutex> lock(g_team_mutex);
+    std::weak_ptr<LaplaceTeamState>& slot = g_teams[team_key_];
+    team_ = slot.lock();
+    if (!team_) {
+      team_ = std::make_shared<LaplaceTeamState>();
+      slot = team_;
+    }
+    if (static_cast<int>(team_->solvers.size()) != num_threads) {
+      team_->solvers.assign(num_threads, nullptr);
+#ifdef VMECPP_USE_LAPACK
+      team_->lu_matrix.clear();
+      team_->ipiv.clear();
+      team_->lu_dim = 0;
+#endif
+      team_->legacy_matrix_reduce_slots.resize(0);
+    }
+    team_->solvers[thread_id] = this;
+  }
 }
 
-// fourp()-equivalent
+LaplaceSolver::~LaplaceSolver() {
+  {
+    std::lock_guard<std::mutex> lock(g_team_mutex);
+    if (team_ != nullptr) {
+      if (thread_id_ >= 0 &&
+          thread_id_ < static_cast<int>(team_->solvers.size()) &&
+          team_->solvers[thread_id_] == this) {
+        team_->solvers[thread_id_] = nullptr;
+      }
+    }
+  }
+  team_.reset();
+  {
+    std::lock_guard<std::mutex> lock(g_team_mutex);
+    const auto it = g_teams.find(team_key_);
+    if (it != g_teams.end() && it->second.expired()) {
+      g_teams.erase(it);
+    }
+  }
+}
+
+void LaplaceSolver::EnsureLegacyGrpmn() {
+  const int mnpd = (2 * nf + 1) * (mf + 1);
+  if (grpmn_sin.size() != mnpd * numLocal) {
+    grpmn_sin.setZero(mnpd * numLocal);
+  }
+  if (s_.lasym && grpmn_cos.size() != mnpd * numLocal) {
+    grpmn_cos.setZero(mnpd * numLocal);
+  }
+}
+
+void LaplaceSolver::EnsureLegacyKernelScratch() {
+  const int size_a_temp =
+      (mf + 1) * (2 * nf + 1) * (2 * nf + 1) * s_.nThetaEff;
+  if (actemp.size() != size_a_temp) {
+    actemp.setZero(size_a_temp);
+    astemp.setZero(size_a_temp);
+  }
+  if (s_.lasym && actemp_cos.size() != size_a_temp) {
+    actemp_cos.setZero(size_a_temp);
+    astemp_cos.setZero(size_a_temp);
+  }
+}
+
+void LaplaceSolver::EnsureLegacyAmats() {
+  const int mnpd = (2 * nf + 1) * (mf + 1);
+  if (amat_sin_sin.size() != mnpd * mnpd) {
+    amat_sin_sin.setZero(mnpd * mnpd);
+  }
+  if (s_.lasym) {
+    if (amat_sin_cos.size() != mnpd * mnpd) {
+      amat_sin_cos.setZero(mnpd * mnpd);
+      amat_cos_sin.setZero(mnpd * mnpd);
+      amat_cos_cos.setZero(mnpd * mnpd);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fused full-update path.
+// ---------------------------------------------------------------------------
+
+void LaplaceSolver::TransformGreensFunctionDerivativeForKlp(
+    int k_local, std::span<const double> greenp_row) {
+  for (int l = 0; l < s_.nThetaReduced; ++l) {
+    const int lRev = (s_.nThetaEven - l) % s_.nThetaEven;
+    for (int k = 0; k < s_.nZeta; ++k) {
+      const int kRev = (s_.nZeta - k) % s_.nZeta;
+      const int kl = l * s_.nZeta + k;
+      const int klRev = lRev * s_.nZeta + kRev;
+      kernel_odd_(l, k) = (greenp_row[kl] - greenp_row[klRev]) * 0.5;
+      if (s_.lasym) {
+        kernel_even_(l, k) = (greenp_row[kl] + greenp_row[klRev]) * 0.5;
+      }
+    }
+  }
+
+  g1_mat_.noalias() = kernel_odd_ * cosnv_scaled_t_;
+  g2_mat_.noalias() = kernel_odd_ * sinnv_scaled_t_;
+  gc_mat_.noalias() = sinmui_scaled.transpose() * g1_mat_;
+  gs_mat_.noalias() = cosmui_scaled.transpose() * g2_mat_;
+  for (int n = 0; n <= nf; ++n) {
+    const int idx_pos = (nf + n) * (mf + 1);
+    const int idx_neg = (nf - n) * (mf + 1);
+    for (int m = 0; m <= mf; ++m) {
+      const double gc = gc_mat_(m, n);
+      const double gs = gs_mat_(m, n);
+      grpmn_sin_row_l_(idx_pos + m, k_local) = gc - gs;
+      if (n > 0) {
+        grpmn_sin_row_l_(idx_neg + m, k_local) = gc + gs;
+      }
+    }
+  }
+
+  if (s_.lasym) {
+    g1_mat_.noalias() = kernel_even_ * cosnv_scaled_t_;
+    g2_mat_.noalias() = kernel_even_ * sinnv_scaled_t_;
+    gc_mat_.noalias() = cosmui_scaled.transpose() * g1_mat_;
+    gs_mat_.noalias() = sinmui_scaled.transpose() * g2_mat_;
+    for (int n = 0; n <= nf; ++n) {
+      const int idx_pos = (nf + n) * (mf + 1);
+      const int idx_neg = (nf - n) * (mf + 1);
+      for (int m = 0; m <= mf; ++m) {
+        const double gc = gc_mat_(m, n);
+        const double gs = gs_mat_(m, n);
+        grpmn_cos_row_l_(idx_pos + m, k_local) = gc + gs;
+        if (n > 0) {
+          grpmn_cos_row_l_(idx_neg + m, k_local) = gc - gs;
+        }
+      }
+    }
+  }
+}
+
+void LaplaceSolver::FinishLpToroidalTransform(int lp, int k_start,
+                                              int k_count) {
+  const int l_local = lp - l_min_;
+  ac_owned_[l_local].noalias() =
+      grpmn_sin_row_l_.leftCols(k_count) *
+      cosnv_scaled_t_.middleRows(k_start, k_count);
+  as_owned_[l_local].noalias() =
+      grpmn_sin_row_l_.leftCols(k_count) *
+      sinnv_scaled_t_.middleRows(k_start, k_count);
+  if (s_.lasym) {
+    ac_cos_owned_[l_local].noalias() =
+        grpmn_cos_row_l_.leftCols(k_count) *
+        cosnv_scaled_t_.middleRows(k_start, k_count);
+    as_cos_owned_[l_local].noalias() =
+        grpmn_cos_row_l_.leftCols(k_count) *
+        sinnv_scaled_t_.middleRows(k_start, k_count);
+  }
+}
+
+void LaplaceSolver::ComputeSourceBvec() {
+  bcos.setZero();
+  bsin.setZero();
+  if (s_.lasym) {
+    bcos_asym.setZero();
+    bsin_asym.setZero();
+  }
+
+  Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic,
+                                 Eigen::RowMajor>>
+      gstore_mat(gstore_symm.data(), s_.nThetaReduced, s_.nZeta);
+  src_bcos_mat_.noalias() = cosnv_scaled * gstore_mat.transpose();
+  src_bsin_mat_.noalias() = sinnv_scaled * gstore_mat.transpose();
+  if (s_.lasym) {
+    Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic,
+                                   Eigen::RowMajor>>
+        gstore_asym_mat(gstore_asym.data(), s_.nThetaReduced, s_.nZeta);
+    src_bcos_mat_asym_.noalias() =
+        cosnv_scaled * gstore_asym_mat.transpose();
+    src_bsin_mat_asym_.noalias() =
+        sinnv_scaled * gstore_asym_mat.transpose();
+  }
+
+  for (int n = 0; n < nf + 1; ++n) {
+    for (int l = 0; l < s_.nThetaReduced; ++l) {
+      const int idx_l_posn = (nf + n) * s_.nThetaReduced + l;
+      bcos[idx_l_posn] = src_bcos_mat_(n, l);
+      bsin[idx_l_posn] = src_bsin_mat_(n, l);
+      if (n > 0) {
+        const int idx_l_negn = (nf - n) * s_.nThetaReduced + l;
+        bcos[idx_l_negn] = src_bcos_mat_(n, l);
+        bsin[idx_l_negn] = -src_bsin_mat_(n, l);
+      }
+      if (s_.lasym) {
+        bcos_asym[idx_l_posn] = src_bcos_mat_asym_(n, l);
+        bsin_asym[idx_l_posn] = src_bsin_mat_asym_(n, l);
+        if (n > 0) {
+          const int idx_l_negn = (nf - n) * s_.nThetaReduced + l;
+          bcos_asym[idx_l_negn] = src_bcos_mat_asym_(n, l);
+          bsin_asym[idx_l_negn] = -src_bsin_mat_asym_(n, l);
+        }
+      }
+    }  // l
+  }  // n
+
+  for (int all_n = 0; all_n < 2 * nf + 1; ++all_n) {
+    Eigen::Map<const Eigen::VectorXd> bcos_n(
+        bcos.data() + all_n * s_.nThetaReduced, s_.nThetaReduced);
+    Eigen::Map<const Eigen::VectorXd> bsin_n(
+        bsin.data() + all_n * s_.nThetaReduced, s_.nThetaReduced);
+    src_result_.noalias() = sinmui_scaled.transpose() * bcos_n;
+    src_result_.noalias() -= cosmui_scaled.transpose() * bsin_n;
+    bvec_sin.segment(all_n * (mf + 1), mf + 1) = src_result_;
+
+    if (s_.lasym) {
+      Eigen::Map<const Eigen::VectorXd> bcos_asym_n(
+          bcos_asym.data() + all_n * s_.nThetaReduced, s_.nThetaReduced);
+      Eigen::Map<const Eigen::VectorXd> bsin_asym_n(
+          bsin_asym.data() + all_n * s_.nThetaReduced, s_.nThetaReduced);
+      src_result_.noalias() = cosmui_scaled.transpose() * bcos_asym_n;
+      src_result_.noalias() += sinmui_scaled.transpose() * bsin_asym_n;
+      bvec_cos.segment(all_n * (mf + 1), mf + 1) = src_result_;
+    }
+  }
+}
+
+void LaplaceSolver::AssembleMatrixRowPartitioned() {
+#ifdef _OPENMP
+#pragma omp barrier
+#endif  // _OPENMP
+
+  if (n_rows_ > 0) {
+    const int mnpd = (2 * nf + 1) * (mf + 1);
+    const int mnpd_dim = s_.lasym ? 2 * mnpd : mnpd;
+    const int num_threads = tp_.get_num_threads();
+
+    const auto assemble = [&](bool is_cos_source) {
+      for (int n = 0; n <= nf; ++n) {
+        ac_n_.setZero();
+        as_n_.setZero();
+        for (int u = 0; u < num_threads; ++u) {
+          const LaplaceSolver* src = team_->solvers[u];
+          CHECK(src != nullptr)
+              << "missing LaplaceSolver team member " << u << " of "
+              << num_threads;
+          for (int l_local = 0; l_local < src->num_l_owned_; ++l_local) {
+            const int l = src->l_min_ + l_local;
+            if (l >= s_.nThetaEff) {
+              continue;
+            }
+            const Eigen::MatrixXd& ac =
+                is_cos_source ? src->ac_cos_owned_[l_local]
+                              : src->ac_owned_[l_local];
+            const Eigen::MatrixXd& as =
+                is_cos_source ? src->as_cos_owned_[l_local]
+                              : src->as_owned_[l_local];
+            ac_n_.col(l) += ac.col(n).segment(row_start_, n_rows_);
+            as_n_.col(l) += as.col(n).segment(row_start_, n_rows_);
+          }
+        }
+
+        p_sc_.noalias() = ac_n_ * w_sin_odd_;
+        p_cs_.noalias() = as_n_ * w_cos_even_;
+
+        const int row_off = (is_cos_source ? mnpd : 0) + row_start_;
+        for (int m = 0; m <= mf; ++m) {
+          const int col_pos = (nf + n) * (mf + 1) + m;
+          Eigen::Map<Eigen::VectorXd>(
+              matrixShare.data() + row_off + col_pos * mnpd_dim, n_rows_) =
+              p_sc_.col(m) - p_cs_.col(m);
+          if (n > 0) {
+            const int col_neg = (nf - n) * (mf + 1) + m;
+            Eigen::Map<Eigen::VectorXd>(
+                matrixShare.data() + row_off + col_neg * mnpd_dim, n_rows_) =
+                p_sc_.col(m) + p_cs_.col(m);
+          }
+        }
+
+        if (s_.lasym) {
+          p_cc_.noalias() = ac_n_ * w_cos_even_;
+          p_ss_.noalias() = as_n_ * w_sin_odd_;
+          for (int m = 0; m <= mf; ++m) {
+            const int col_pos = mnpd + (nf + n) * (mf + 1) + m;
+            Eigen::Map<Eigen::VectorXd>(
+                matrixShare.data() + row_off + col_pos * mnpd_dim, n_rows_) =
+                p_cc_.col(m) + p_ss_.col(m);
+            if (n > 0) {
+              const int col_neg = mnpd + (nf - n) * (mf + 1) + m;
+              Eigen::Map<Eigen::VectorXd>(
+                  matrixShare.data() + row_off + col_neg * mnpd_dim,
+                  n_rows_) = p_cc_.col(m) - p_ss_.col(m);
+            }
+          }
+        }
+      }  // n
+    };
+
+    assemble(/*is_cos_source=*/false);
+    if (s_.lasym) {
+      assemble(/*is_cos_source=*/true);
+    }
+
+    // Zero the dummy m = 0 rows of all n < 0 modes (row-partitioned).
+    for (int all_n = 0; all_n < nf; ++all_n) {
+      const int row = all_n * (mf + 1);
+      if (row >= row_start_ && row < row_end_) {
+        for (int col = 0; col < mnpd_dim; ++col) {
+          matrixShare[row + col * mnpd_dim] = 0.0;
+          if (s_.lasym) {
+            matrixShare[(row + mnpd) + col * mnpd_dim] = 0.0;
+          }
+        }
+      }
+    }
+
+    // Diagonal +0.5 (and the extra +0.5 at (0, 0) of the cos-cos block).
+    for (int i = row_start_; i < row_end_; ++i) {
+      matrixShare[i + i * mnpd_dim] += 0.5;
+      if (s_.lasym) {
+        matrixShare[(i + mnpd) + (i + mnpd) * mnpd_dim] += 0.5;
+      }
+    }
+    if (s_.lasym) {
+      const int mn0 = nf * (mf + 1);
+      if (mn0 >= row_start_ && mn0 < row_end_) {
+        matrixShare[(mn0 + mnpd) + (mn0 + mnpd) * mnpd_dim] += 0.5;
+      }
+    }
+  }
+
+#ifdef _OPENMP
+#pragma omp barrier
+#endif  // _OPENMP
+}
+
+// ---------------------------------------------------------------------------
+// Legacy staged path.
+// ---------------------------------------------------------------------------
+
 void LaplaceSolver::TransformGreensFunctionDerivative(
     const Eigen::VectorXd& greenp) {
+  EnsureLegacyGrpmn();
   grpmn_sin.setZero();
   if (s_.lasym) {
     grpmn_cos.setZero();
   }
 
-  // Temporary vectors for toroidal transform results - allocated once outside
-  // loops
   Eigen::VectorXd g1_symm(nf + 1);
   Eigen::VectorXd g2_symm(nf + 1);
   Eigen::VectorXd kernel_odd(s_.nZeta);
@@ -143,16 +641,12 @@ void LaplaceSolver::TransformGreensFunctionDerivative(
         const int kRev = (s_.nZeta - k) % s_.nZeta;
         const int kl = l * s_.nZeta + k;
         const int klRev = lRev * s_.nZeta + kRev;
-        // 0.5 factor for even/odd decomposition
         kernel_odd[k] = (greenp[klpOff + kl] - greenp[klpOff + klRev]) * 0.5;
         if (s_.lasym) {
           kernel_even[k] = (greenp[klpOff + kl] + greenp[klpOff + klRev]) * 0.5;
         }
       }
 
-      // Compute toroidal transform using matrix-vector product
-      // g1_symm[n] = sum_k cosnv_scaled[n, k] * kernel_odd[k]
-      // g2_symm[n] = sum_k sinnv_scaled[n, k] * kernel_odd[k]
       g1_symm.noalias() = cosnv_scaled * kernel_odd;
       g2_symm.noalias() = sinnv_scaled * kernel_odd;
       if (s_.lasym) {
@@ -160,7 +654,6 @@ void LaplaceSolver::TransformGreensFunctionDerivative(
         g2_asym.noalias() = sinnv_scaled * kernel_even;
       }
 
-      // Compute poloidal transform
       for (int m = 0; m < mf + 1; ++m) {
         const double cosmui = cosmui_scaled(l, m);
         const double sinmui = sinmui_scaled(l, m);
@@ -178,13 +671,6 @@ void LaplaceSolver::TransformGreensFunctionDerivative(
           }
 
           if (s_.lasym) {
-            // even kernel maps to cos(mu - nv) and cos(mu + nv) basis:
-            // g1_asym*cosmui + g2_asym*sinmui = cos(mu)*cos(nv) +
-            // sin(mu)*sin(nv)
-            //   = cos(mu - nv)  [posn]
-            // g1_asym*cosmui - g2_asym*sinmui = cos(mu)*cos(nv) -
-            // sin(mu)*sin(nv)
-            //   = cos(mu + nv)  [negn]
             const double gcos_asym = g1_asym[n] * cosmui;
             const double gsin_asym = g2_asym[n] * sinmui;
 
@@ -197,14 +683,10 @@ void LaplaceSolver::TransformGreensFunctionDerivative(
         }  // n
       }  // m
     }  // l
-  }  // kl'
+  }  // klp
 }  // TransformGreensFunctionDerivative
 
 void LaplaceSolver::SymmetriseSourceTerm(const Eigen::VectorXd& gstore) {
-  // gstore_symm receives the half that is anti-symmetric under (u,v) -> (-u,-v)
-  // and feeds the sin-basis source. gstore_asym receives the symmetric half
-  // and feeds the cos-basis source (lasym only). Both carry a 1/2 from the
-  // even/odd decomposition.
   for (int l = 0; l < s_.nThetaReduced; ++l) {
     const int lRev = (s_.nThetaEven - l) % s_.nThetaEven;
     for (int k = 0; k < s_.nZeta; ++k) {
@@ -224,10 +706,10 @@ void LaplaceSolver::SymmetriseSourceTerm(const Eigen::VectorXd& gstore) {
 void LaplaceSolver::AccumulateFullGrpmn(
     const Eigen::VectorXd& grpmn_sin_singular,
     const Eigen::VectorXd& grpmn_cos_singular) {
+  EnsureLegacyGrpmn();
   const int mnpd = (mf + 1) * (2 * nf + 1);
   const double inv_nfp = 1.0 / s_.nfp;
 
-  // Use Eigen Map to view std::vector as Eigen vector and vectorize
   Eigen::Map<const Eigen::VectorXd> sin_singular(grpmn_sin_singular.data(),
                                                  mnpd * numLocal);
   grpmn_sin += sin_singular * inv_nfp;
@@ -240,6 +722,8 @@ void LaplaceSolver::AccumulateFullGrpmn(
 }  // AccumulateFullGrpmn
 
 void LaplaceSolver::PerformToroidalFourierTransforms() {
+  EnsureLegacyGrpmn();
+  EnsureLegacyKernelScratch();
   bcos.setZero();
   bsin.setZero();
   if (s_.lasym) {
@@ -247,18 +731,13 @@ void LaplaceSolver::PerformToroidalFourierTransforms() {
     bsin_asym.setZero();
   }
 
-  // Map gstore_symm as a matrix [nThetaReduced x nZeta] for efficient access
   Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic,
                                  Eigen::RowMajor>>
       gstore_mat(gstore_symm.data(), s_.nThetaReduced, s_.nZeta);
 
-  // First loop: compute bcos and bsin using matrix multiplication
-  // bcos_mat[n, l] = sum_k cosnv_scaled[n,k] * gstore_mat[l,k]
-  // This is equivalent to: bcos_mat = cosnv_scaled * gstore_mat^T
   Eigen::MatrixXd bcos_mat = cosnv_scaled * gstore_mat.transpose();
   Eigen::MatrixXd bsin_mat = sinnv_scaled * gstore_mat.transpose();
 
-  // Same toroidal transform on the cos-basis source (lasym only).
   Eigen::MatrixXd bcos_mat_asym;
   Eigen::MatrixXd bsin_mat_asym;
   if (s_.lasym) {
@@ -269,7 +748,6 @@ void LaplaceSolver::PerformToroidalFourierTransforms() {
     bsin_mat_asym = sinnv_scaled * gstore_asym_mat.transpose();
   }
 
-  // Copy results to the output arrays with proper indexing
   for (int n = 0; n < nf + 1; ++n) {
     for (int l = 0; l < s_.nThetaReduced; ++l) {
       const int idx_l_posn = (nf + n) * s_.nThetaReduced + l;
@@ -302,24 +780,13 @@ void LaplaceSolver::PerformToroidalFourierTransforms() {
     astemp_cos.setZero();
   }
 
-  // PERFORM KV (TOROIDAL ANGLE) TRANSFORM for matrix A
-  // The key insight: for each (l, k) pair in the klp range, we accumulate:
-  // actemp[(mn, nf+n, l)] += cosnv_scaled(n, k) * grpmn_sin(mn, klpRel)
-  //
-  // Reorganize as: for each k, accumulate contributions from all (l, mn, n)
-  // For a given k, cosnv_scaled(:, k) is a vector of length (nf+1)
-  // grpmn_sin is [mnpd x numLocal]
-
-  // For each unique l value in [tp_.ztMin, tp_.ztMax)
   for (int l = 0; l < s_.nThetaEff; ++l) {
-    // Find all k values for this l
     for (int k = 0; k < s_.nZeta; ++k) {
       const int klp = l * s_.nZeta + k;
       if (klp < tp_.ztMin || klp >= tp_.ztMax) continue;
 
       const int klpRel = klp - tp_.ztMin;
 
-      // Get the column of cosnv_scaled and sinnv_scaled for this k
       Eigen::VectorXd cosn_k = cosnv_scaled.col(k);
       Eigen::VectorXd sinn_k = sinnv_scaled.col(k);
 
@@ -328,7 +795,6 @@ void LaplaceSolver::PerformToroidalFourierTransforms() {
         const double grpmn_cos_val =
             s_.lasym ? grpmn_cos[mn * numLocal + klpRel] : 0.0;
 
-        // Vectorized accumulation for all n values
         for (int n = 0; n < nf + 1; ++n) {
           const int idx_a_posn =
               (mn * (2 * nf + 1) + (nf + n)) * s_.nThetaEff + l;
@@ -343,7 +809,6 @@ void LaplaceSolver::PerformToroidalFourierTransforms() {
     }
   }
 
-  // Copy positive n to negative n with sign change
   for (int mn = 0; mn < mnpd; ++mn) {
     for (int n = 1; n < nf + 1; ++n) {
       for (int l = 0; l < s_.nThetaEff; ++l) {
@@ -358,13 +823,15 @@ void LaplaceSolver::PerformToroidalFourierTransforms() {
           actemp_cos[idx_a_negn] = actemp_cos[idx_a_posn];
           astemp_cos[idx_a_negn] = -astemp_cos[idx_a_posn];
         }
-      }  // klp, effectively l
-    }  // n
-  }  // mn
+      }
+    }
+  }
 }  // PerformToroidalFourierTransforms
 
 void LaplaceSolver::PerformPoloidalFourierTransforms() {
   const int mnpd = (mf + 1) * (2 * nf + 1);
+  EnsureLegacyKernelScratch();
+  EnsureLegacyAmats();
   bvec_sin.setZero();
   amat_sin_sin.setZero();
   if (s_.lasym) {
@@ -374,10 +841,6 @@ void LaplaceSolver::PerformPoloidalFourierTransforms() {
     amat_cos_cos.setZero();
   }
 
-  // bvec_sin uses bcos/bsin (from the anti-symmetric source) with the
-  // (sinm, -cosm) sin-projection weights. bvec_cos uses bcos_asym/bsin_asym
-  // (from the symmetric source) with the (cosm, +sinm) cos-projection
-  // weights (Fortran NESTOR/fouri.f90 lines 117-119).
   for (int all_n = 0; all_n < 2 * nf + 1; ++all_n) {
     Eigen::Map<const Eigen::VectorXd> bcos_n(
         bcos.data() + all_n * s_.nThetaReduced, s_.nThetaReduced);
@@ -405,13 +868,6 @@ void LaplaceSolver::PerformPoloidalFourierTransforms() {
     }
   }  // all_n
 
-  // Matrix blocks. amat_sin_sin (Fortran amatrix(:,:,1)) uses actemp/astemp
-  // (sin'-projected kernel) with sin-unprimed weights. amat_sin_cos
-  // (amatrix(:,:,2)) uses the same actemp/astemp with cos-unprimed weights.
-  // amat_cos_sin (amatrix(:,:,3)) uses actemp_cos/astemp_cos (cos'-projected
-  // kernel) with sin-unprimed weights. amat_cos_cos (amatrix(:,:,4)) uses
-  // actemp_cos/astemp_cos with cos-unprimed weights. The four blocks are
-  // assembled into amatsq in BuildMatrix.
   for (int mn = 0; mn < mnpd; ++mn) {
     for (int all_n = 0; all_n < 2 * nf + 1; ++all_n) {
       Eigen::VectorXd actemp_l(s_.nThetaReduced);
@@ -431,11 +887,6 @@ void LaplaceSolver::PerformPoloidalFourierTransforms() {
           amat_sin_sin[idx_amat] = result_ss[m];
         }
       } else {
-        // The sin-source kernel grpmn_sin is evaluated on the full theta range
-        // as well, so its poloidal projection folds about theta -> -theta the
-        // same way as the cos-source kernel below: the sin-projection takes
-        // the part of actemp that is odd under the reflection and the part of
-        // astemp that is even, the cos-projection the other two parts.
         Eigen::VectorXd ac_odd(s_.nThetaReduced), as_even(s_.nThetaReduced);
         Eigen::VectorXd ac_even(s_.nThetaReduced), as_odd(s_.nThetaReduced);
         for (int l = 0; l < s_.nThetaReduced; ++l) {
@@ -460,12 +911,6 @@ void LaplaceSolver::PerformPoloidalFourierTransforms() {
           amat_sin_cos[idx_amat] = result_sc[m];
         }
 
-        // The cos-source kernel grpmn_cos is evaluated on the full theta range.
-        // Its poloidal projection must cover that range, so fold actemp_cos /
-        // astemp_cos about theta -> -theta into the reduced-range parts the
-        // reduced-range weights expect (sin-observation <- antisymmetric fold,
-        // cos-observation <- symmetric fold; actemp transforms even under the
-        // reflection, astemp odd).
         Eigen::VectorXd cac_so(s_.nThetaReduced), cas_so(s_.nThetaReduced);
         Eigen::VectorXd cac_co(s_.nThetaReduced), cas_co(s_.nThetaReduced);
         for (int l = 0; l < s_.nThetaReduced; ++l) {
@@ -497,53 +942,57 @@ void LaplaceSolver::PerformPoloidalFourierTransforms() {
 void LaplaceSolver::BuildMatrix() {
   const int mnpd = (mf + 1) * (2 * nf + 1);
   const int mnpd_dim = s_.lasym ? 2 * mnpd : mnpd;
+  EnsureLegacyAmats();
 
-  // Each thread lays its contribution to amatrix into its own row of
-  // reduce_slots, which the fold below sums in thread order. For lasym = false
-  // this is a flat copy; for lasym = true the four blocks (sin-sin, sin-cos,
-  // cos-sin, cos-cos) go into the four quadrants of the column-major 2 * mnpd
-  // matrix (Fortran NESTOR/fouri.f90 amatsq).
-  const int matrix_size = mnpd_dim * mnpd_dim;
-  double* const slot = reduce_slots_.data() + tp_.get_thread_id() * matrix_size;
+  const std::size_t matrix_size =
+      static_cast<std::size_t>(mnpd_dim) * static_cast<std::size_t>(mnpd_dim);
+  const int num_threads = tp_.get_num_threads();
+  const int thread_id = tp_.get_thread_id();
+  const std::size_t needed =
+      static_cast<std::size_t>(num_threads) * matrix_size;
+  double* reduce_base = reduce_slots_.data();
+  if (reduce_slots_.size() < needed) {
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+    {
+      if (static_cast<std::size_t>(team_->legacy_matrix_reduce_slots.size()) <
+          needed) {
+        team_->legacy_matrix_reduce_slots.resize(
+            static_cast<Eigen::Index>(needed));
+      }
+    }
+    // Implicit barrier at the end of omp single publishes the buffer.
+    reduce_base = team_->legacy_matrix_reduce_slots.data();
+  }
+  double* const slot =
+      reduce_base + static_cast<std::size_t>(thread_id) * matrix_size;
   std::fill_n(slot, matrix_size, 0.0);
   if (!s_.lasym) {
     Eigen::Map<Eigen::VectorXd> slot_map(slot, mnpd * mnpd);
     slot_map = amat_sin_sin;
   } else {
-    const int stride = mnpd_dim;  // column-major leading dim
+    const int stride = mnpd_dim;
     for (int j = 0; j < mnpd; ++j) {
       for (int i = 0; i < mnpd; ++i) {
         const int src = j * mnpd + i;
-        // top-left: sin-sin'
         slot[i + j * stride] = amat_sin_sin[src];
-        // top-right: sin-cos' (Fortran amatrix(:,:,2))
         slot[i + (j + mnpd) * stride] = amat_sin_cos[src];
-        // bottom-left: cos-sin' (Fortran amatrix(:,:,3))
         slot[(i + mnpd) + j * stride] = amat_cos_sin[src];
-        // bottom-right: cos-cos'
         slot[(i + mnpd) + (j + mnpd) * stride] = amat_cos_cos[src];
       }
     }
   }
-  SumOverThreads(slot, matrix_size, tp_.get_thread_id(), tp_.get_num_threads(),
-                 reduce_slots_.data(), matrixShare.data());
+  SumOverThreads(slot, matrix_size, thread_id, num_threads, reduce_base,
+                 matrixShare.data());
 
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
   {
-    // TODO(jons): Get back to only having the minimal set of unique Fourier
-    // coefficients in the linear system. set n = [-nf, ..., -1], m=0 elements
-    // to zero
-    // --> only have unique non-zero Fourier coefficients in linear system!
     for (int mnp = 0; mnp < mnpd; ++mnp) {
       for (int all_n = 0; all_n < nf; ++all_n) {
         const int m = 0;
-        // For lasym the matrix is mnpd_dim x mnpd_dim column-major, so the
-        // (row, col) entry sits at row + col * mnpd_dim. The Fortran code's
-        // amatrix(1:mn0-mf1:mf1, :, :) zero-out applies independently to all
-        // ndim^2 blocks; here we mirror that by zeroing the corresponding
-        // rows in each block (m=0, all_n<nf is the m=0, n<0 set).
         if (!s_.lasym) {
           matrixShare[(mnp * (2 * nf + 1) + all_n) * (mf + 1) + m] = 0.0;
         } else {
@@ -553,22 +1002,16 @@ void LaplaceSolver::BuildMatrix() {
           matrixShare[(row + mnpd) + mnp * mnpd_dim] = 0.0;
           matrixShare[(row + mnpd) + (mnp + mnpd) * mnpd_dim] = 0.0;
         }
-      }  // all_n
-    }  // mn'
+      }
+    }
 
-    // add diagonal term
     if (!s_.lasym) {
       for (int mn = 0; mn < mnpd; ++mn) {
         matrixShare[mn * mnpd + mn] += 0.5;
       }
     } else {
-      // Both sin-sin and cos-cos diagonals carry the +0.5 from the analytic
-      // singular contribution. The cos-cos (m=0, n=0) mode gets an extra
-      // +0.5 (Fortran NESTOR/fouri.f90 line 183) to match the orthogonality
-      // normalization of the cos basis at the (0, 0) mode.
       const int stride = mnpd_dim;
-      const int mn0 = nf * (mf + 1);  // (m=0, n=0) in the all_n * (mf+1) + m
-                                      // indexing
+      const int mn0 = nf * (mf + 1);
       for (int mn = 0; mn < mnpd; ++mn) {
         matrixShare[mn + mn * stride] += 0.5;
         matrixShare[(mn + mnpd) + (mn + mnpd) * stride] += 0.5;
@@ -576,24 +1019,38 @@ void LaplaceSolver::BuildMatrix() {
       matrixShare[(mn0 + mnpd) + (mn0 + mnpd) * stride] += 0.5;
     }
   }
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
 }  // BuildMatrix
 
 void LaplaceSolver::DecomposeMatrix() {
   const int mnpd = (mf + 1) * (2 * nf + 1);
   const int mnpd_dim = s_.lasym ? 2 * mnpd : mnpd;
 
-  // perform LU factorization of the matrix
-  // (only needed when matrix is updated --> every nvacskip iterations)
+#ifdef VMECPP_USE_LAPACK
+  if (mnpd_dim <= 0) {
+    return;
+  }
+  const std::size_t mat_elems =
+      static_cast<std::size_t>(mnpd_dim) * mnpd_dim;
+  team_->lu_matrix.assign(matrixShare.data(), matrixShare.data() + mat_elems);
+  team_->ipiv.resize(mnpd_dim);
+  team_->lu_dim = mnpd_dim;
+  const int blas_threads =
+      (mnpd_dim >= 128) ? std::max(1, tp_.get_num_threads()) : 1;
+  OpenBlasThreadGuard guard(blas_threads);
+  int info = 0;
+  dgetrf_(&mnpd_dim, &mnpd_dim, team_->lu_matrix.data(), &mnpd_dim,
+          team_->ipiv.data(), &info);
+  CHECK_EQ(info, 0) << "singular matrix in LaplaceSolver::DecomposeMatrix "
+                       "(dgetrf info="
+                    << info << ")";
+#else
   Eigen::Map<const Eigen::MatrixXd> matrix_map(matrixShare.data(), mnpd_dim,
                                                mnpd_dim);
   lu_decomposition_->compute(matrix_map);
 
-  // A zero diagonal entry in the U factor means an exactly singular matrix.
   CHECK((lu_decomposition_->matrixLU().diagonal().array() != 0.0).all())
       << "singular matrix in LaplaceSolver::DecomposeMatrix";
+#endif
 }  // DecomposeMatrix
 
 void LaplaceSolver::SolveForPotential(
@@ -603,8 +1060,12 @@ void LaplaceSolver::SolveForPotential(
   const int mnpd_dim = s_.lasym ? 2 * mnpd : mnpd;
   const double inv_nfp = 1.0 / s_.nfp;
 
-  // each thread lays its contribution into its own row of reduce_slots
-  double* const slot = reduce_slots_.data() + tp_.get_thread_id() * mnpd_dim;
+  const int num_threads = tp_.get_num_threads();
+  const int thread_id = tp_.get_thread_id();
+  CHECK_GE(reduce_slots_.size(),
+           static_cast<std::size_t>(num_threads) * mnpd_dim);
+  double* const slot =
+      reduce_slots_.data() + static_cast<std::size_t>(thread_id) * mnpd_dim;
   std::fill_n(slot, mnpd_dim, 0.0);
   {
     Eigen::Map<Eigen::VectorXd> slot_sin(slot, mnpd);
@@ -626,10 +1087,6 @@ void LaplaceSolver::SolveForPotential(
 #pragma omp single
 #endif  // _OPENMP
   {
-    // TODO(jons): Get back to only having the minimal set of unique Fourier
-    // coefficients in the linear system. set n = [-nf, ..., -1], m=0 elements
-    // to zero
-    // --> only have unique non-zero Fourier coefficients in linear system!
     for (int all_n = 0; all_n < nf; ++all_n) {
       const int m = 0;
       bvecShare[all_n * (mf + 1) + m] = 0.0;
@@ -638,17 +1095,25 @@ void LaplaceSolver::SolveForPotential(
       }
     }
 
-    // solve for given RHS using the factorization computed in
-    // DecomposeMatrix(). Use a temporary for the result: bvecShare is both
-    // the right-hand side and the destination, and aliasing it directly
-    // against the input of PartialPivLU::solve() is not guaranteed safe.
+#ifdef VMECPP_USE_LAPACK
+    CHECK_EQ(team_->lu_dim, mnpd_dim);
+    const int blas_threads =
+        (mnpd_dim >= 1024) ? std::max(1, tp_.get_num_threads()) : 1;
+    OpenBlasThreadGuard guard(blas_threads);
+    char trans = 'N';
+    int nrhs = 1;
+    int info = 0;
+    dgetrs_(&trans, &mnpd_dim, &nrhs, team_->lu_matrix.data(), &mnpd_dim,
+            team_->ipiv.data(), bvecShare.data(), &mnpd_dim, &info);
+    CHECK_EQ(info, 0) << "LaplaceSolver::SolveForPotential dgetrs failed "
+                         "(info="
+                      << info << ")";
+#else
     Eigen::Map<const Eigen::VectorXd> rhs(bvecShare.data(), mnpd_dim);
-    const Eigen::VectorXd solution = lu_decomposition_->solve(rhs);
-    Eigen::Map<Eigen::VectorXd>(bvecShare.data(), mnpd_dim) = solution;
+    solution_ = lu_decomposition_->solve(rhs);
+    Eigen::Map<Eigen::VectorXd>(bvecShare.data(), mnpd_dim) = solution_;
+#endif
   }
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
-}
+}  // SolveForPotential
 
 }  // namespace vmecpp

@@ -13,9 +13,12 @@ namespace vmecpp {
 // In 2D guv is absent and drops out. Shared, allocation-free over flat buffers
 // (n = number of half-grid points), between IdealMhdModel::computeBCo and the
 // Enzyme autodiff path.
-inline void ComputeBCo(const double* guu, const double* guv, const double* gvv,
-                       const double* bsupu, const double* bsupv, bool lthreed,
-                       int n, double* bsubu, double* bsubv) {
+inline void ComputeBCo(const double* __restrict__ guu,
+                       const double* __restrict__ guv,
+                       const double* __restrict__ gvv,
+                       const double* __restrict__ bsupu,
+                       const double* __restrict__ bsupv, bool lthreed, int n,
+                       double* __restrict__ bsubu, double* __restrict__ bsubv) {
   if (lthreed) {
     for (int i = 0; i < n; ++i) {
       bsubu[i] = guu[i] * bsupu[i] + guv[i] * bsupv[i];

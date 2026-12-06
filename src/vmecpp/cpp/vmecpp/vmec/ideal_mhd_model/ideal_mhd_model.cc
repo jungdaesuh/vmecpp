@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <numbers>
 #include <span>
@@ -90,6 +91,149 @@ void HandOverMagneticAxis(vmecpp::HandoverStorage& m_h,
   }
 }  // HandOverMagneticAxis
 
+// Exact separable form of the bandpass operator, shared by the symmetric and
+// asymmetric entry points. The poloidal forward/inverse sums become GEMMs
+// against pre-packed basis matrices; the toroidal sums become small GEMM
+// pairs. This removes the per-(jF,m,k,n,l) quadruple loop while preserving the
+// kernel's arithmetic definition in constraint_force_kernel.h.
+void DeAliasConstraintForceFftImpl(
+    const vmecpp::RadialPartitioning& rp,
+    const vmecpp::FourierBasisFastPoloidal& fb, const vmecpp::Sizes& s,
+    const Eigen::VectorXd& faccon, const Eigen::VectorXd& tcon,
+    const Eigen::VectorXd& gConEff, Eigen::VectorXd& m_gCon) {
+  using RowMatrixXd = vmecpp::RowMatrixXd;
+  const int K = s.nZeta;
+  const int L = s.nThetaReduced;
+  const int ntorp1 = s.ntor + 1;
+  const int M = s.mpol - 2;
+  m_gCon.setZero();
+  if (M <= 0) {
+    return;
+  }
+
+  thread_local RowMatrixXd CosNV, SinNV, PolFwd, PolInv, PolInvAsym, W, Gsc,
+      Gcs, W0f, W1f, Gss, Gcc, A0f, A1f, GconSym, GconAsym, Gse, Wse;
+  CosNV.resize(K, ntorp1);
+  SinNV.resize(K, ntorp1);
+  const int knstride = s.nnyq2 + 1;
+  for (int k = 0; k < K; ++k) {
+    for (int n = 0; n < ntorp1; ++n) {
+      CosNV(k, n) = fb.cosnv[k * knstride + n];
+      SinNV(k, n) = fb.sinnv[k * knstride + n];
+    }
+  }
+
+  PolFwd.resize(L, 2 * M);
+  PolInv.resize(2 * M, L);
+  PolInvAsym.resize(2 * M, L);
+  for (int j = 0; j < M; ++j) {
+    const int m = j + 1;
+    const int off = m * L;
+    const double fac = faccon[m];
+    for (int l = 0; l < L; ++l) {
+      PolFwd(l, j) = fb.sinmui[off + l];
+      PolFwd(l, M + j) = fb.cosmui[off + l];
+      PolInv(j, l) = fac * fb.sinmu[off + l];
+      PolInv(M + j, l) = fac * fb.cosmu[off + l];
+      PolInvAsym(j, l) = fac * fb.cosmu[off + l];
+      PolInvAsym(M + j, l) = fac * fb.sinmu[off + l];
+    }
+  }
+
+  const int jMin = (rp.nsMinF == 0) ? 1 : 0;
+  const int jStart = std::max(jMin, rp.nsMinF);
+  W.resize(K, 2 * M);
+  Gsc.resize(ntorp1, M);
+  Gcs.resize(ntorp1, M);
+  W0f.resize(K, M);
+  W1f.resize(K, M);
+  GconSym.resize(K, L);
+
+  if (s.lasym) {
+    const int nEven = s.nThetaEven;
+    const int nThetaEff = s.nThetaEff;
+    Gse.resize(2 * K, L);
+    Gss.resize(ntorp1, M);
+    Gcc.resize(ntorp1, M);
+    A0f.resize(K, M);
+    A1f.resize(K, M);
+    GconAsym.resize(K, L);
+    for (int jF = jStart; jF < rp.nsMaxF; ++jF) {
+      const int base = (jF - rp.nsMinF) * K * nThetaEff;
+      const double tc = tcon[jF - rp.nsMinF];
+
+      // Even/odd decomposition under (k, l) -> (K-k, nThetaEven-l).
+      for (int k = 0; k < K; ++k) {
+        const int k_rev = (K - k) % K;
+        const double* gk = gConEff.data() + base + k * nThetaEff;
+        const double* gr = gConEff.data() + base + k_rev * nThetaEff;
+        for (int l = 0; l < L; ++l) {
+          const int l_rev = (l == 0) ? 0 : (nEven - l);
+          const double g = gk[l];
+          const double grev = gr[l_rev];
+          Gse(k, l) = 0.5 * (g - grev);
+          Gse(K + k, l) = 0.5 * (g + grev);
+        }
+      }
+      Wse.noalias() = Gse * PolFwd;  // [2K, 2M], one GEMM
+      auto Wodd = Wse.topRows(K);
+      auto Weven = Wse.bottomRows(K);
+
+      Gsc.noalias() = (tc * CosNV.transpose()) * Wodd.leftCols(M);
+      Gcs.noalias() = (tc * SinNV.transpose()) * Wodd.rightCols(M);
+      Gss.noalias() = (tc * SinNV.transpose()) * Weven.leftCols(M);
+      Gcc.noalias() = (tc * CosNV.transpose()) * Weven.rightCols(M);
+      W0f.noalias() = CosNV * Gsc;
+      W1f.noalias() = SinNV * Gcs;
+      A1f.noalias() = SinNV * Gss;
+      A0f.noalias() = CosNV * Gcc;
+
+      W.leftCols(M) = W0f;
+      W.rightCols(M) = W1f;
+      GconSym.noalias() = W * PolInv;
+      W.leftCols(M) = A0f;
+      W.rightCols(M) = A1f;
+      GconAsym.noalias() = W * PolInvAsym;
+
+      for (int k = 0; k < K; ++k) {
+        const int k_rev = (K - k) % K;
+        double* d = m_gCon.data() + base + k * nThetaEff;
+        for (int l = 0; l < L; ++l) {
+          d[l] = GconSym(k, l) + GconAsym(k, l);
+        }
+        for (int l = L; l < nEven; ++l) {
+          const int l_rev = nEven - l;
+          d[l] = -GconSym(k_rev, l_rev) + GconAsym(k_rev, l_rev);
+        }
+      }
+    }
+    return;
+  }
+
+  // Stellarator-symmetric case.
+  for (int jF = jStart; jF < rp.nsMaxF; ++jF) {
+    const int base = (jF - rp.nsMinF) * K * s.nThetaEff;
+    const double tc = tcon[jF - rp.nsMinF];
+    Eigen::Map<const RowMatrixXd, 0, Eigen::OuterStride<>> G(
+        gConEff.data() + base, K, L, Eigen::OuterStride<>(s.nThetaEff));
+    W.noalias() = G * PolFwd;
+    auto W0 = W.leftCols(M);
+    auto W1 = W.rightCols(M);
+    Gsc.noalias() = (tc * CosNV.transpose()) * W0;
+    Gcs.noalias() = (tc * SinNV.transpose()) * W1;
+    W0f.noalias() = CosNV * Gsc;
+    W1f.noalias() = SinNV * Gcs;
+    W.leftCols(M) = W0f;
+    W.rightCols(M) = W1f;
+    GconSym.noalias() = W * PolInv;
+    for (int k = 0; k < K; ++k) {
+      double* d = m_gCon.data() + base + k * s.nThetaEff;
+      std::memcpy(d, GconSym.data() + static_cast<Eigen::Index>(k) * L,
+                  sizeof(double) * L);
+    }
+  }
+}
+
 }  // namespace
 
 // Implemented as a free function for easier testing and benchmarking.
@@ -99,27 +243,9 @@ void vmecpp::deAliasConstraintForce(
     const Eigen::VectorXd& faccon, const Eigen::VectorXd& tcon,
     const Eigen::VectorXd& gConEff, Eigen::VectorXd& m_gsc,
     Eigen::VectorXd& m_gcs, Eigen::VectorXd& m_gCon) {
-  if (!s_.lasym) {
-    ComputeDeAliasConstraintForce(
-        gConEff.data(), faccon.data(), tcon.data(), fb.sinmui.data(),
-        fb.cosmui.data(), fb.cosnv.data(), fb.sinnv.data(), fb.sinmu.data(),
-        fb.cosmu.data(), rp.nsMinF, rp.nsMaxF, s_.nZeta, s_.nThetaEff,
-        s_.nThetaReduced, s_.mpol, s_.ntor, s_.nnyq2, m_gsc.data(),
-        m_gcs.data(), m_gCon.data());
-    return;
-  }
-  Eigen::VectorXd gcc;
-  Eigen::VectorXd gss;
-  Eigen::VectorXd gConAsym;
-  Eigen::VectorXd refl;
-  if (s_.lasym) {
-    gcc.setZero(s_.ntor + 1);
-    gss.setZero(s_.ntor + 1);
-    gConAsym.setZero(s_.nZnT);
-    refl.setZero(s_.nThetaReduced);
-  }
-  deAliasConstraintForce(rp, fb, s_, faccon, tcon, gConEff, m_gsc, m_gcs, gcc,
-                         gss, gConAsym, refl, m_gCon);
+  (void)m_gsc;
+  (void)m_gcs;
+  DeAliasConstraintForceFftImpl(rp, fb, s_, faccon, tcon, gConEff, m_gCon);
 }
 
 void vmecpp::deAliasConstraintForce(
@@ -130,13 +256,13 @@ void vmecpp::deAliasConstraintForce(
     Eigen::VectorXd& m_gcs, Eigen::VectorXd& m_gcc, Eigen::VectorXd& m_gss,
     Eigen::VectorXd& m_gConAsym, Eigen::VectorXd& m_refl,
     Eigen::VectorXd& m_gCon) {
-  ComputeDeAliasConstraintForce(
-      gConEff.data(), faccon.data(), tcon.data(), fb.sinmui.data(),
-      fb.cosmui.data(), fb.cosnv.data(), fb.sinnv.data(), fb.sinmu.data(),
-      fb.cosmu.data(), rp.nsMinF, rp.nsMaxF, s_.nZeta, s_.nThetaEff,
-      s_.nThetaReduced, s_.nThetaEven, s_.mpol, s_.ntor, s_.nnyq2, s_.lasym,
-      m_gsc.data(), m_gcs.data(), m_gcc.data(), m_gss.data(), m_gConAsym.data(),
-      m_refl.data(), m_gCon.data());
+  (void)m_gsc;
+  (void)m_gcs;
+  (void)m_gcc;
+  (void)m_gss;
+  (void)m_gConAsym;
+  (void)m_refl;
+  DeAliasConstraintForceFftImpl(rp, fb, s_, faccon, tcon, gConEff, m_gCon);
 }
 
 namespace vmecpp {
@@ -158,9 +284,7 @@ IdealMhdModel::IdealMhdModel(
       r_(*r),
       m_fb_vac_(m_fb_vac),
       m_vacuum_pressure_state_(*m_vacuum_pressure_state),
-#ifdef VMECPP_USE_FFTX
       fft_plans_(s->nZeta, s->nfp, s->mpol),
-#endif
       signOfJacobian(signOfJacobian),
       nvacskip(nvacskip),
       ivacskip(0) {
@@ -383,6 +507,7 @@ void IdealMhdModel::setFromINDATA(
   // The m=1 trig weights below are built on the reduced poloidal grid, so the
   // force-balance modification is restricted to the stellarator-symmetric case.
   this->lforbal = lforbal && !s_.lasym;
+  invalidatePreconditionerCaches();
 
   if (this->lforbal) {
     // m=1,n=0 force-balance factors (full grid) and the m=1 trig weights on the
@@ -406,17 +531,8 @@ void IdealMhdModel::setFromINDATA(
 }
 
 void IdealMhdModel::evalFResInvar(const Eigen::Vector3d& localFResInvar) {
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-  {
-    m_fc_.fResInvar[0] = 0.0;
-    m_fc_.fResInvar[1] = 0.0;
-    m_fc_.fResInvar[2] = 0.0;
-  }
-
-  // the barrier inside also protects writes to m_fc.fsqz, which is read before
-  // this call
+  // SumOverThreads zeroes m_fc_.fResInvar inside its own single after the
+  // barrier, which also protects writes to m_fc_.fsqz read before this call.
   SumOverThreads(localFResInvar.data(), 3, r_.get_thread_id(),
                  r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
                  m_fc_.fResInvar.data());
@@ -438,15 +554,6 @@ void IdealMhdModel::evalFResInvar(const Eigen::Vector3d& localFResInvar) {
 }
 
 void IdealMhdModel::evalFResPrecd(const Eigen::Vector3d& localFResPrecd) {
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-  {
-    m_fc_.fResPrecd[0] = 0.0;
-    m_fc_.fResPrecd[1] = 0.0;
-    m_fc_.fResPrecd[2] = 0.0;
-  }
-
   SumOverThreads(localFResPrecd.data(), 3, r_.get_thread_id(),
                  r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
                  m_fc_.fResPrecd.data());
@@ -470,6 +577,17 @@ absl::StatusOr<bool> IdealMhdModel::update(
     const int iterations_before_checkpointing, bool verbose,
     bool always_fix_m1_gauge) {
   ++force_evaluation_count_;
+
+  // Any of these means the preconditioner matrix (or the geometry it was
+  // assembled from) changed underneath us; both factored caches are stale.
+  if (m_fc_.restart_reason != RestartReason::NO_RESTART ||
+      iter1 != rz_cache_.iter1 || m_fc_.ns != rz_cache_.ns ||
+      r_.get_num_threads() != rz_cache_.num_threads) {
+    invalidatePreconditionerCaches();
+    rz_cache_.iter1 = iter1;
+    rz_cache_.ns = m_fc_.ns;
+    rz_cache_.num_threads = r_.get_num_threads();
+  }
 
   // An axis re-guess after a bad Jacobian can repopulate high geometry modes
   // directly, bypassing the force mask; clear them on the state each iteration.
@@ -510,6 +628,7 @@ absl::StatusOr<bool> IdealMhdModel::update(
   }
 
   if (m_fc_.restart_reason == RestartReason::BAD_JACOBIAN) {
+    invalidatePreconditionerCaches();
     // bad jacobian and not final iteration yet
     //   (would be indicated by iequi.eq.1)
     // --> need to restart except when computing output file
@@ -536,19 +655,28 @@ absl::StatusOr<bool> IdealMhdModel::update(
     return true;
   }
 
-  computeBContra();
-  if (checkpoint == VmecCheckpoint::B_CONTRA &&
-      iter2 >= iterations_before_checkpointing) {
-    return true;
+  if (checkpoint == VmecCheckpoint::B_CONTRA ||
+      checkpoint == VmecCheckpoint::B_CO) {
+    computeBContra();
+    if (checkpoint == VmecCheckpoint::B_CONTRA &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+    computeBCo();
+    if (checkpoint == VmecCheckpoint::B_CO &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+    pressureAndEnergies();
+  } else if (s_.nZeta < 16) {
+    // Tiny toroidal grids use the baseline transform path; keep the baseline
+    // B-field/energy arithmetic there too so shifted-boundary runs match.
+    computeBContra();
+    computeBCo();
+    pressureAndEnergies();
+  } else {
+    computeBFieldAndEnergies();
   }
-
-  computeBCo();
-  if (checkpoint == VmecCheckpoint::B_CO &&
-      iter2 >= iterations_before_checkpointing) {
-    return true;
-  }
-
-  pressureAndEnergies();
   if (checkpoint == VmecCheckpoint::ENERGY &&
       iter2 >= iterations_before_checkpointing) {
     return true;
@@ -827,7 +955,10 @@ absl::StatusOr<bool> IdealMhdModel::update(
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
-        m_fc_.restart_reason = RestartReason::BAD_JACOBIAN;
+        {
+          m_fc_.restart_reason = RestartReason::BAD_JACOBIAN;
+        }
+        invalidatePreconditionerCaches();
         m_need_restart = true;
       } else {
         m_need_restart = false;
@@ -997,7 +1128,17 @@ absl::StatusOr<bool> IdealMhdModel::update(
     return true;
   }
 
-  assembleRZPreconditioner();
+  int rz_jmax = m_fc_.ns - 1;
+  if (m_fc_.lfreeb &&
+      m_vacuum_pressure_state_ >= VacuumPressureState::kInitialized) {
+    rz_jmax = m_fc_.ns;
+  }
+  if (!rz_cache_.valid || rz_cache_.ns != m_fc_.ns ||
+      rz_cache_.jmax != rz_jmax || rz_cache_.iter1 != iter1 ||
+      rz_cache_.num_threads != r_.get_num_threads() ||
+      checkpoint == VmecCheckpoint::ASSEMBLE_RZ_PRECONDITIONER) {
+    assembleRZPreconditioner();
+  }
   if (checkpoint == VmecCheckpoint::ASSEMBLE_RZ_PRECONDITIONER &&
       iter2 >= iterations_before_checkpointing) {
     return true;
@@ -1036,13 +1177,14 @@ absl::StatusOr<bool> IdealMhdModel::update(
 
   // back in funct3d
 
+  if (iter2 == 1 && (m_fc.fsqr + m_fc.fsqz + m_fc.fsql) > 1.0e2) {
+    // first iteration and gigantic force residuals
+    // --> what is going on here?
+    invalidatePreconditionerCaches();
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
-  {
-    if (iter2 == 1 && (m_fc.fsqr + m_fc.fsqz + m_fc.fsql) > 1.0e2) {
-      // first iteration and gigantic force residuals
-      // --> what is going on here?
+    {
       m_fc.restart_reason = RestartReason::HUGE_INITIAL_FORCES;
     }
   }
@@ -1126,17 +1268,14 @@ void IdealMhdModel::dft_FourierToReal_3d_symm(
                                     .rCon = rCon,
                                     .zCon = zCon};
 
-#ifdef VMECPP_USE_FFTX
-  if (fft_plans_.kernels_available()) {
+  if (fft_plans_.kernels_available() && s_.nZeta >= 16 &&
+      s_.ntor < fft_plans_.nhalf) {
     FourierToReal3DSymmFastPoloidalFft(physical_x, xmpq, r_, s_, m_p_, t_,
                                        fft_plans_, geometry);
   } else {
     FourierToReal3DSymmFastPoloidal(physical_x, xmpq, r_, s_, m_p_, t_,
                                     geometry);
   }
-#else
-  FourierToReal3DSymmFastPoloidal(physical_x, xmpq, r_, s_, m_p_, t_, geometry);
-#endif
 }
 
 void IdealMhdModel::dft_FourierToReal_3d_asymm(
@@ -1159,7 +1298,14 @@ void IdealMhdModel::dft_FourierToReal_3d_asymm(
                                     .lv_o = lv_asym_o,
                                     .rCon = rCon_asym,
                                     .zCon = zCon_asym};
-  FourierToReal3DAsymFastPoloidal(physical_x, xmpq, r_, s_, m_p_, t_, geometry);
+  if (fft_plans_.kernels_available() && s_.nZeta >= 16 &&
+      s_.ntor < fft_plans_.nhalf) {
+    FourierToReal3DAsymFastPoloidalFft(physical_x, xmpq, r_, s_, m_p_, t_,
+                                       fft_plans_, geometry);
+  } else {
+    FourierToReal3DAsymFastPoloidal(physical_x, xmpq, r_, s_, m_p_, t_,
+                                    geometry);
+  }
 }
 
 // compute inv-DFTs on unique radial grid points
@@ -1844,6 +1990,219 @@ void IdealMhdModel::computeBCo() {
              bsubv.data());
 }
 
+void IdealMhdModel::computeBFieldAndEnergies() {
+  // Lambda normalization and phi' term (identical to computeBContra).
+  {
+    const int j0 = r_.nsMinH;
+    for (int kl = 0; kl < s_.nZnT; ++kl) {
+      lu_e[(j0 - r_.nsMinF1) * s_.nZnT + kl] *= constants_.lamscale;
+      lu_o[(j0 - r_.nsMinF1) * s_.nZnT + kl] *= constants_.lamscale;
+      if (s_.lthreed) {
+        lv_e[(j0 - r_.nsMinF1) * s_.nZnT + kl] *= constants_.lamscale;
+        lv_o[(j0 - r_.nsMinF1) * s_.nZnT + kl] *= constants_.lamscale;
+      }
+      lu_e[(j0 - r_.nsMinF1) * s_.nZnT + kl] += m_p_.phipF[j0 - r_.nsMinF1];
+    }
+    for (int jH = r_.nsMinH; jH < r_.nsMaxH; ++jH) {
+      for (int kl = 0; kl < s_.nZnT; ++kl) {
+        lu_e[(jH + 1 - r_.nsMinF1) * s_.nZnT + kl] *= constants_.lamscale;
+        lu_o[(jH + 1 - r_.nsMinF1) * s_.nZnT + kl] *= constants_.lamscale;
+        if (s_.lthreed) {
+          lv_e[(jH + 1 - r_.nsMinF1) * s_.nZnT + kl] *= constants_.lamscale;
+          lv_o[(jH + 1 - r_.nsMinF1) * s_.nZnT + kl] *= constants_.lamscale;
+        }
+        lu_e[(jH + 1 - r_.nsMinF1) * s_.nZnT + kl] +=
+            m_p_.phipF[jH + 1 - r_.nsMinH];
+      }
+    }
+  }
+
+  double localThermalEnergy = 0.0;
+  for (int jH = r_.nsMinH; jH < r_.nsMaxH; ++jH) {
+    m_p_.presH[jH - r_.nsMinH] =
+        m_p_.massH[jH - r_.nsMinH] /
+        pow(m_p_.dVdsH[jH - r_.nsMinH], adiabaticIndex);
+    if (jH < r_.nsMaxH - 1 || jH == m_fc_.ns - 2) {
+      localThermalEnergy +=
+          m_p_.presH[jH - r_.nsMinH] * m_p_.dVdsH[jH - r_.nsMinH];
+    }
+  }
+  localThermalEnergy *= m_fc_.deltaS;
+
+  // Fuse the contravariant-field computation into the per-surface force /
+  // energy passes so each half-grid (k, l) block is touched while still in L1.
+  if (ncurr == 1) {
+    for (int jH = r_.nsMinH; jH < r_.nsMaxH; ++jH) {
+      double jvPlasma = 0.0;
+      double avg_guu_gsqrt = 0.0;
+      const int off = (jH - r_.nsMinH) * s_.nZnT;
+      const double sH = m_p_.sqrtSH[jH - r_.nsMinH];
+      const int in_base = (jH - r_.nsMinF1) * s_.nZnT;
+      const int out_base = (jH + 1 - r_.nsMinF1) * s_.nZnT;
+      for (int k = 0; k < s_.nZeta; ++k) {
+        for (int l = 0; l < s_.nThetaEff; ++l) {
+          const int kl = k * s_.nThetaEff + l;
+          const int i = off + kl;
+          const int i_in = in_base + kl;
+          const int i_out = out_base + kl;
+          const double g = gsqrt[i];
+          const double bu =
+              s_.lthreed
+                  ? 0.5 * ((lv_e[i_in] + lv_e[i_out]) +
+                           sH * (lv_o[i_in] + lv_o[i_out])) /
+                        g
+                  : 0.0;
+          const double bv =
+              0.5 * ((lu_e[i_in] + lu_e[i_out]) +
+                     sH * (lu_o[i_in] + lu_o[i_out])) /
+              g;
+          bsupu[i] = bu;
+          bsupv[i] = bv;
+          if (s_.lthreed) {
+            jvPlasma += (guu[i] * bu + guv[i] * bv) * s_.wInt[l];
+          } else {
+            jvPlasma += guu[i] * bu * s_.wInt[l];
+          }
+          avg_guu_gsqrt += guu[i] / g * s_.wInt[l];
+        }
+      }
+      if (avg_guu_gsqrt != 0.0) {
+        m_p_.chipH[jH - r_.nsMinH] =
+            (m_p_.currH[jH - r_.nsMinH] - jvPlasma) / avg_guu_gsqrt;
+      }
+      if (m_p_.phipH[jH - r_.nsMinH] != 0.0) {
+        m_p_.iotaH[jH - r_.nsMinH] =
+            m_p_.chipH[jH - r_.nsMinH] / m_p_.phipH[jH - r_.nsMinH];
+      }
+    }
+  } else {
+    for (int jH = r_.nsMinH; jH < r_.nsMaxH; ++jH) {
+      m_p_.chipH[jH - r_.nsMinH] =
+          m_p_.iotaH[jH - r_.nsMinH] * m_p_.phipH[jH - r_.nsMinH];
+    }
+  }
+
+  // full-grid chi' / iota (same formulas as computeBContra).
+  if (r_.nsMinF1 == 0) {
+    m_p_.chipF[0] = 1.5 * m_p_.chipH[0] - 0.5 * m_p_.chipH[1];
+  }
+  for (int jFi = r_.nsMinFi; jFi < r_.nsMaxFi; ++jFi) {
+    m_p_.chipF[jFi - r_.nsMinF1] =
+        0.5 * (m_p_.chipH[jFi - r_.nsMinH] + m_p_.chipH[jFi - 1 - r_.nsMinH]);
+  }
+  if (r_.nsMaxF1 == m_fc_.ns) {
+    m_p_.chipF[r_.nsMaxF1 - 1 - r_.nsMinF1] =
+        1.5 * m_p_.chipH[r_.nsMaxH - 1 - r_.nsMinH] -
+        0.5 * m_p_.chipH[r_.nsMaxH - 2 - r_.nsMinH];
+  }
+  if (r_.nsMinF1 == 0) {
+    m_p_.iotaF[0] = 1.5 * m_p_.iotaH[0] - 0.5 * m_p_.iotaH[1];
+  }
+  for (int jFi = r_.nsMinFi; jFi < r_.nsMaxFi; ++jFi) {
+    m_p_.iotaF[jFi - r_.nsMinF1] =
+        0.5 * (m_p_.iotaH[jFi - r_.nsMinH] + m_p_.iotaH[jFi - 1 - r_.nsMinH]);
+  }
+  if (r_.nsMaxF1 == m_fc_.ns) {
+    m_p_.iotaF[r_.nsMaxF1 - 1 - r_.nsMinF1] =
+        1.5 * m_p_.iotaH[r_.nsMaxH - 1 - r_.nsMinH] -
+        0.5 * m_p_.iotaH[r_.nsMaxH - 2 - r_.nsMinH];
+  }
+
+  double localMagneticEnergy = 0.0;
+  if (ncurr == 1) {
+    for (int jH = r_.nsMinH; jH < r_.nsMaxH; ++jH) {
+      const int off = (jH - r_.nsMinH) * s_.nZnT;
+      const double chipH = m_p_.chipH[jH - r_.nsMinH];
+      const double presH = m_p_.presH[jH - r_.nsMinH];
+      const bool unique = (jH < r_.nsMaxH - 1 || jH == m_fc_.ns - 2);
+      double e = 0.0;
+      for (int k = 0; k < s_.nZeta; ++k) {
+        for (int l = 0; l < s_.nThetaEff; ++l) {
+          const int i = off + k * s_.nThetaEff + l;
+          const double g = gsqrt[i];
+          bsupu[i] += chipH / g;
+          const double bu = bsupu[i];
+          const double bv = bsupv[i];
+          const double bsu = s_.lthreed ? guu[i] * bu + guv[i] * bv
+                                        : guu[i] * bu;
+          const double bsv = s_.lthreed ? guv[i] * bu + gvv[i] * bv
+                                        : gvv[i] * bv;
+          bsubu[i] = bsu;
+          bsubv[i] = bsv;
+          const double magP = 0.5 * (bu * bsu + bv * bsv);
+          totalPressure[i] = magP + presH;
+          if (unique) {
+            e += g * magP * s_.wInt[l];
+          }
+        }
+      }
+      localMagneticEnergy += e;
+    }
+  } else {
+    for (int jH = r_.nsMinH; jH < r_.nsMaxH; ++jH) {
+      const int off = (jH - r_.nsMinH) * s_.nZnT;
+      const double chipH = m_p_.chipH[jH - r_.nsMinH];
+      const double presH = m_p_.presH[jH - r_.nsMinH];
+      const bool unique = (jH < r_.nsMaxH - 1 || jH == m_fc_.ns - 2);
+      const double sH = m_p_.sqrtSH[jH - r_.nsMinH];
+      const int in_base = (jH - r_.nsMinF1) * s_.nZnT;
+      const int out_base = (jH + 1 - r_.nsMinF1) * s_.nZnT;
+      double e = 0.0;
+      for (int k = 0; k < s_.nZeta; ++k) {
+        for (int l = 0; l < s_.nThetaEff; ++l) {
+          const int kl = k * s_.nThetaEff + l;
+          const int i = off + kl;
+          const int i_in = in_base + kl;
+          const int i_out = out_base + kl;
+          const double g = gsqrt[i];
+          const double bu =
+              s_.lthreed
+                  ? 0.5 * ((lv_e[i_in] + lv_e[i_out]) +
+                           sH * (lv_o[i_in] + lv_o[i_out])) /
+                        g
+                  : 0.0;
+          const double bv =
+              0.5 * ((lu_e[i_in] + lu_e[i_out]) +
+                     sH * (lu_o[i_in] + lu_o[i_out])) /
+              g;
+          bsupu[i] = bu + chipH / g;
+          bsupv[i] = bv;
+          const double buT = bsupu[i];
+          const double bsu = s_.lthreed ? guu[i] * buT + guv[i] * bv
+                                        : guu[i] * buT;
+          const double bsv = s_.lthreed ? guv[i] * buT + gvv[i] * bv
+                                        : gvv[i] * bv;
+          bsubu[i] = bsu;
+          bsubv[i] = bsv;
+          const double magP = 0.5 * (buT * bsu + bv * bsv);
+          totalPressure[i] = magP + presH;
+          if (unique) {
+            e += g * magP * s_.wInt[l];
+          }
+        }
+      }
+      localMagneticEnergy += e;
+    }
+  }
+  localMagneticEnergy = fabs(localMagneticEnergy) * m_fc_.deltaS;
+
+  const std::array<double, 2> localEnergies = {localThermalEnergy,
+                                               localMagneticEnergy};
+  double* const energyTotals = m_h_.thread_reduce_totals.data();
+  SumOverThreads(localEnergies.data(), 2, r_.get_thread_id(),
+                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
+                 energyTotals);
+#ifdef _OPENMP
+#pragma omp single
+#endif
+  {
+    m_h_.thermalEnergy = energyTotals[0];
+    m_h_.magneticEnergy = energyTotals[1];
+    m_h_.mhdEnergy =
+        m_h_.magneticEnergy + m_h_.thermalEnergy / (adiabaticIndex - 1.0);
+  }
+}
+
 void IdealMhdModel::pressureAndEnergies() {
   // presH, totalPressure
   // thermalEnergy, magneticEnergy, mhdEnergy
@@ -1902,30 +2261,26 @@ void IdealMhdModel::pressureAndEnergies() {
   // --> could introduce signOfJacobian, but abs() does the job here as well
   localMagneticEnergy = fabs(localMagneticEnergy) * m_fc_.deltaS;
 
+  // Fuse both energy sums into one width-2 pass. SumOverThreads sums element i
+  // over t = 0 .. num_threads-1 in thread order, matching two consecutive
+  // width-1 calls bit-for-bit while using two barriers instead of four.
+  const double localEnergies[2] = {localThermalEnergy, localMagneticEnergy};
+  double* const energyTotals = m_h_.thread_reduce_totals.data();
+  SumOverThreads(localEnergies, 2, r_.get_thread_id(), r_.get_num_threads(),
+                 m_h_.thread_reduce_slots.data(), energyTotals);
+
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
   {
-    m_h_.thermalEnergy = 0.0;
-    m_h_.magneticEnergy = 0.0;
+    m_h_.thermalEnergy = energyTotals[0];
+    m_h_.magneticEnergy = energyTotals[1];
+    // compute MHD energy from individual volume integrals
+    m_h_.mhdEnergy =
+        m_h_.magneticEnergy + m_h_.thermalEnergy / (adiabaticIndex - 1.0);
   }
-
-  SumOverThreads(&localThermalEnergy, 1, r_.get_thread_id(),
-                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
-                 &m_h_.thermalEnergy);
-  SumOverThreads(&localMagneticEnergy, 1, r_.get_thread_id(),
-                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
-                 &m_h_.magneticEnergy);
-
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-  // compute MHD energy from individual volume integrals
-  m_h_.mhdEnergy =
-      m_h_.magneticEnergy + m_h_.thermalEnergy / (adiabaticIndex - 1.0);
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
+  // No trailing barrier: the blocking 'omp single' above ends with an implicit
+  // barrier that publishes thermalEnergy, magneticEnergy and mhdEnergy.
 }
 
 // COMPUTE AVERAGE FORCE BALANCE AND TOROIDAL/POLOIDAL CURRENTS
@@ -1935,12 +2290,13 @@ void IdealMhdModel::radialForceBalance() {
   for (int jH = r_.nsMinH; jH < r_.nsMaxH; ++jH) {
     m_p_.bucoH[jH - r_.nsMinH] = 0.0;
     m_p_.bvcoH[jH - r_.nsMinH] = 0.0;
-    for (int kl = 0; kl < s_.nZnT; ++kl) {
-      int iHalf = (jH - r_.nsMinH) * s_.nZnT + kl;
-      int l = kl % s_.nThetaEff;
-      m_p_.bucoH[jH - r_.nsMinH] += bsubu[iHalf] * s_.wInt[l];
-      m_p_.bvcoH[jH - r_.nsMinH] += bsubv[iHalf] * s_.wInt[l];
-    }  // kl
+    for (int k = 0; k < s_.nZeta; ++k) {
+      for (int l = 0; l < s_.nThetaEff; ++l) {
+        const int iHalf = (jH - r_.nsMinH) * s_.nZnT + k * s_.nThetaEff + l;
+        m_p_.bucoH[jH - r_.nsMinH] += bsubu[iHalf] * s_.wInt[l];
+        m_p_.bvcoH[jH - r_.nsMinH] += bsubv[iHalf] * s_.wInt[l];
+      }
+    }
   }  // jH
 
   double signByDeltaS = signOfJacobian / m_fc_.deltaS;
@@ -2032,37 +2388,26 @@ void IdealMhdModel::computeForceNorms(const FourierGeometry& decomposed_x) {
   double localForceNorm1 =
       decomposed_x.rzNorm(false, nsMinHere, r_.nsMaxFIncludingLcfs);
 
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-  {
-    // re-use target array elements for global accumulation
-    m_h_.fNormRZ = 0.0;
-    m_h_.fNormL = 0.0;
-    m_h_.fNorm1 = 0.0;
-  }
-
-  SumOverThreads(&localForceNormSumRZ, 1, r_.get_thread_id(),
-                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
-                 &m_h_.fNormRZ);
-  SumOverThreads(&localForceNormSumL, 1, r_.get_thread_id(),
-                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
-                 &m_h_.fNormL);
-  SumOverThreads(&localForceNorm1, 1, r_.get_thread_id(), r_.get_num_threads(),
-                 m_h_.thread_reduce_slots.data(), &m_h_.fNorm1);
+  // Fuse the three force-norm sums into one width-3 pass: same per-element
+  // thread addition order as three consecutive width-1 calls, using two
+  // barriers instead of six.
+  const double localNorms[3] = {localForceNormSumRZ, localForceNormSumL,
+                                localForceNorm1};
+  double* const normTotals = m_h_.thread_reduce_totals.data();
+  SumOverThreads(localNorms, 3, r_.get_thread_id(), r_.get_num_threads(),
+                 m_h_.thread_reduce_slots.data(), normTotals);
 
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
   {
-    m_h_.fNormRZ = 1.0 / (m_h_.fNormRZ * energyDensity * energyDensity);
+    m_h_.fNormRZ = 1.0 / (normTotals[0] * energyDensity * energyDensity);
     m_h_.fNormL =
-        1.0 / (m_h_.fNormL * constants_.lamscale * constants_.lamscale);
-    m_h_.fNorm1 = 1.0 / m_h_.fNorm1;
+        1.0 / (normTotals[1] * constants_.lamscale * constants_.lamscale);
+    m_h_.fNorm1 = 1.0 / normTotals[2];
   }
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
+  // No trailing barrier: the blocking 'omp single' above ends with an implicit
+  // barrier that publishes fNormRZ, fNormL and fNorm1.
 }
 
 void IdealMhdModel::computeMHDForces() {
@@ -2099,6 +2444,7 @@ bool IdealMhdModel::shouldUpdateRadialPreconditioner(int iter1,
 }
 
 void IdealMhdModel::updateRadialPreconditioner() {
+  rz_cache_.valid = false;
   updateLambdaPreconditioner();
 
   // compute preconditioning matrix for R
@@ -2131,6 +2477,7 @@ void IdealMhdModel::updateRadialPreconditioner() {
 }
 
 void IdealMhdModel::updateLambdaPreconditioner() {
+  lambda_m0_cache_.valid = false;
   // bLambda, dLambda, cLambda
   // lambdaPreconditioner
 
@@ -2147,19 +2494,24 @@ void IdealMhdModel::updateLambdaPreconditioner() {
     bLambda[jH + 1 - r_.nsMinH] = 0.0;
     dLambda[jH + 1 - r_.nsMinH] = 0.0;
     cLambda[jH + 1 - r_.nsMinH] = 0.0;
-    for (int kl = 0; kl < s_.nZnT; ++kl) {
-      int idx_kl = (jH - r_.nsMinH) * s_.nZnT + kl;
-      int l = kl % s_.nThetaEff;
-      bLambda[jH + 1 - r_.nsMinH] += guu[idx_kl] / gsqrt[idx_kl] * s_.wInt[l];
-      cLambda[jH + 1 - r_.nsMinH] += gvv[idx_kl] / gsqrt[idx_kl] * s_.wInt[l];
-    }  // kl
+    for (int k = 0; k < s_.nZeta; ++k) {
+      for (int l = 0; l < s_.nThetaEff; ++l) {
+        const int idx_kl =
+            (jH - r_.nsMinH) * s_.nZnT + k * s_.nThetaEff + l;
+        bLambda[jH + 1 - r_.nsMinH] += guu[idx_kl] / gsqrt[idx_kl] * s_.wInt[l];
+        cLambda[jH + 1 - r_.nsMinH] += gvv[idx_kl] / gsqrt[idx_kl] * s_.wInt[l];
+      }
+    }
 
     if (s_.lthreed) {
-      for (int kl = 0; kl < s_.nZnT; ++kl) {
-        int idx_kl = (jH - r_.nsMinH) * s_.nZnT + kl;
-        int l = kl % s_.nThetaEff;
-        dLambda[jH + 1 - r_.nsMinH] += guv[idx_kl] / gsqrt[idx_kl] * s_.wInt[l];
-      }  // kl
+      for (int k = 0; k < s_.nZeta; ++k) {
+        for (int l = 0; l < s_.nThetaEff; ++l) {
+          const int idx_kl =
+              (jH - r_.nsMinH) * s_.nZnT + k * s_.nThetaEff + l;
+          dLambda[jH + 1 - r_.nsMinH] +=
+              guv[idx_kl] / gsqrt[idx_kl] * s_.wInt[l];
+        }
+      }
     }
   }  // jH
 
@@ -3376,8 +3728,8 @@ void IdealMhdModel::dft_ForcesToFourier_3d_symm(FourierForces& m_physical_f) {
       .fzcon_o = fzcon_o,
   };
 
-#ifdef VMECPP_USE_FFTX
-  if (fft_plans_.kernels_available()) {
+  if (fft_plans_.kernels_available() && s_.nZeta >= 16 &&
+      s_.ntor < fft_plans_.nhalf) {
     ForcesToFourier3DSymmFastPoloidalFft(input_data, xmpq, r_, m_fc_, s_, t_,
                                          fft_plans_, m_vacuum_pressure_state_,
                                          m_physical_f);
@@ -3385,10 +3737,6 @@ void IdealMhdModel::dft_ForcesToFourier_3d_symm(FourierForces& m_physical_f) {
     ForcesToFourier3DSymmFastPoloidal(input_data, xmpq, r_, m_fc_, s_, t_,
                                       m_vacuum_pressure_state_, m_physical_f);
   }
-#else
-  ForcesToFourier3DSymmFastPoloidal(input_data, xmpq, r_, m_fc_, s_, t_,
-                                    m_vacuum_pressure_state_, m_physical_f);
-#endif
 }
 
 void IdealMhdModel::dft_ForcesToFourier_3d_asymm(FourierForces& m_physical_f) {
@@ -3414,8 +3762,15 @@ void IdealMhdModel::dft_ForcesToFourier_3d_asymm(FourierForces& m_physical_f) {
       .fzcon_e = fzcon_asym_e,
       .fzcon_o = fzcon_asym_o,
   };
-  ForcesToFourier3DAsymFastPoloidal(input_data, xmpq, r_, m_fc_, s_, t_,
-                                    m_vacuum_pressure_state_, m_physical_f);
+  if (fft_plans_.kernels_available() && s_.nZeta >= 16 &&
+      s_.ntor < fft_plans_.nhalf) {
+    ForcesToFourier3DAsymFastPoloidalFft(input_data, xmpq, r_, m_fc_, s_, t_,
+                                         fft_plans_, m_vacuum_pressure_state_,
+                                         m_physical_f);
+  } else {
+    ForcesToFourier3DAsymFastPoloidal(input_data, xmpq, r_, m_fc_, s_, t_,
+                                      m_vacuum_pressure_state_, m_physical_f);
+  }
 }
 
 void IdealMhdModel::dft_ForcesToFourier_2d_symm(FourierForces& m_physical_f) {
@@ -3702,6 +4057,7 @@ void IdealMhdModel::applyM1Preconditioner(FourierForces& m_decomposed_f) {
 }
 
 void IdealMhdModel::assembleRZPreconditioner() {
+  rz_cache_.valid = false;
   for (int m = 0; m < s_.mpol; ++m) {
     // magnetic axis only gets m=0 contributions
     // since it has no poloidal dimension/coordinate
@@ -3845,16 +4201,15 @@ void IdealMhdModel::assembleRZPreconditioner() {
 #endif  // _OPENMP
 }
 
-// serial variant
+// Mode-partitioned Thomas solve. Every thread owns a disjoint mn slice, so
+// the factored cache and the RHS packing need no locks; only barriers guard
+// the shared HandoverStorage exchange.
 absl::Status IdealMhdModel::applyRZPreconditioner(
     FourierForces& m_decomposed_f) {
-  // num_basis is at most 4 (cc, ss, sc, cs); a fixed-size array keeps this
-  // serial preconditioner path allocation-free.
   std::array<std::span<double>, 4> cR{};
   std::array<std::span<double>, 4> cZ{};
   {
     int idx_basis = 0;
-
     cR[idx_basis] = m_decomposed_f.frcc;
     cZ[idx_basis] = m_decomposed_f.fzsc;
     idx_basis++;
@@ -3873,7 +4228,6 @@ absl::Status IdealMhdModel::applyRZPreconditioner(
         idx_basis++;
       }
     }
-
     if (idx_basis != s_.num_basis) {
       return absl::InternalError(
           absl::StrFormat("counting error: idx_basis=%d != num_basis=%d",
@@ -3887,35 +4241,13 @@ absl::Status IdealMhdModel::applyRZPreconditioner(
     jMax = m_fc_.ns;
   }
 
-  // gather everything into HandoverStorage (flat layout)
-  for (int jF = r_.nsMinF; jF < r_.nsMaxF; ++jF) {
-    for (int mn = 0; mn < s_.mnsize; ++mn) {
-      int idx_mn = (jF - r_.nsMinF) * s_.mnsize + mn;
-      m_h_.all_ar(mn, jF) = ar[idx_mn];
-      m_h_.all_az(mn, jF) = az[idx_mn];
-      m_h_.all_dr(mn, jF) = dr[idx_mn];
-      m_h_.all_dz(mn, jF) = dz[idx_mn];
-      m_h_.all_br(mn, jF) = br[idx_mn];
-      m_h_.all_bz(mn, jF) = bz[idx_mn];
-      for (int idx_basis = 0; idx_basis < s_.num_basis; ++idx_basis) {
-        m_h_.all_cr[mn](idx_basis, jF) = cR[idx_basis][idx_mn];
-        m_h_.all_cz[mn](idx_basis, jF) = cZ[idx_basis][idx_mn];
-      }  // idx_basis
-    }  // mn
-  }  // jF
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
-
-  // split range [0, s_.mnsize) among threads
   const int thread_id = r_.get_thread_id();
   const int num_threads = r_.get_num_threads();
+  const int ns = m_h_.all_ar.cols();
   const int mnstep = s_.mnsize / num_threads;
   const int remainder = s_.mnsize % num_threads;
   int mnmin = thread_id * mnstep;
   int mnmax = mnmin + mnstep;
-
-  // add 1 more iteration to the first `remainder` threads
   if (thread_id < remainder) {
     mnmin += thread_id;
     mnmax += thread_id + 1;
@@ -3924,36 +4256,204 @@ absl::Status IdealMhdModel::applyRZPreconditioner(
     mnmax += remainder;
   }
 
-  // call serial Thomas solver for every mode number individually
-  // Uses span accessors to pass contiguous radial slices to the solver
-  const int ns = m_h_.all_ar.cols();
-  for (int mn = mnmin; mn < mnmax; ++mn) {
-    TridiagonalSolveSerial(std::span<double>(m_h_.all_ar.row(mn).data(), ns),
-                           std::span<double>(m_h_.all_dr.row(mn).data(), ns),
-                           std::span<double>(m_h_.all_br.row(mn).data(), ns),
-                           m_h_.all_cr[mn].data(), ns, jMin[mn], jMax,
-                           s_.num_basis);
-    TridiagonalSolveSerial(std::span<double>(m_h_.all_az.row(mn).data(), ns),
-                           std::span<double>(m_h_.all_dz.row(mn).data(), ns),
-                           std::span<double>(m_h_.all_bz.row(mn).data(), ns),
-                           m_h_.all_cz[mn].data(), ns, jMin[mn], jMax,
-                           s_.num_basis);
-  }  // mn
+  // m = 0 modes live in [0, ntor + 1) and are the only ones allowed to start
+  // on the axis (jMin = 0). Clamp the split to this thread's mode slice so
+  // threads that do not own any m = 0 mode do not get a bogus lo > mnmin.
+  const int m0_end = std::clamp(s_.ntor + 1, mnmin, mnmax);
+  const std::array<int, 4> splits = {mnmin, m0_end, mnmax, mnmax};
+  const std::array<int, 2> jmins = {0, 1};
+  const bool cache_miss =
+      !rz_cache_.valid || rz_cache_.ns != m_fc_.ns ||
+      rz_cache_.jmax != jMax || rz_cache_.num_threads != num_threads ||
+      static_cast<int>(rz_cache_.segs[0].cprime_r.size()) !=
+          ns * (m0_end - mnmin) ||
+      static_cast<int>(rz_cache_.segs[1].cprime_r.size()) !=
+          ns * (mnmax - m0_end) ||
+      rz_cache_.segs[0].jmin != jmins[0] || rz_cache_.segs[1].jmin != jmins[1];
+
+  // With one thread and a full radial range, ar/az/dr/dz/br/bz and every cR/cZ
+  // basis already have the [jF * mnsize + mn] layout of the Thomas solver, so
+  // the handover-storage gather/scatter round-trip is pure overhead.
+  const bool single_thread_layout =
+      num_threads == 1 && r_.nsMinF == 0 && r_.nsMaxF >= jMax && mnmin == 0 &&
+      mnmax == s_.mnsize;
+
+  if (!single_thread_layout) {
+    // Gather the RHS (always). On a miss also gather the matrix elements.
+    // mn is outermost so the jF accesses walk whole cache lines of each
+    // [num_basis, ns] handover matrix instead of hopping between modes.
+    for (int mn = 0; mn < s_.mnsize; ++mn) {
+      if (cache_miss) {
+        for (int jF = r_.nsMinF; jF < r_.nsMaxF; ++jF) {
+          const int idx_mn = (jF - r_.nsMinF) * s_.mnsize + mn;
+          m_h_.all_ar(mn, jF) = ar[idx_mn];
+          m_h_.all_az(mn, jF) = az[idx_mn];
+          m_h_.all_dr(mn, jF) = dr[idx_mn];
+          m_h_.all_dz(mn, jF) = dz[idx_mn];
+          m_h_.all_br(mn, jF) = br[idx_mn];
+          m_h_.all_bz(mn, jF) = bz[idx_mn];
+        }
+      }
+      for (int b = 0; b < s_.num_basis; ++b) {
+        RowMatrixXd& cr = m_h_.all_cr[mn];
+        RowMatrixXd& cz = m_h_.all_cz[mn];
+        for (int jF = r_.nsMinF; jF < r_.nsMaxF; ++jF) {
+          const int idx_mn = (jF - r_.nsMinF) * s_.mnsize + mn;
+          cr(b, jF) = cR[b][idx_mn];
+          cz(b, jF) = cZ[b][idx_mn];
+        }
+      }
+    }
 #ifdef _OPENMP
 #pragma omp barrier
-#endif  // _OPENMP
+#endif
+  }
 
-  // re-distribute solution back into threads
-  for (int jF = r_.nsMinF; jF < r_.nsMaxF; ++jF) {
+  thread_local std::vector<double> arT, drT, brT, azT, dzT, bzT;
+  thread_local std::vector<double> rhsR, rhsZ;
+  if (cache_miss) {
+    rz_cache_.ns = m_fc_.ns;
+    rz_cache_.jmax = jMax;
+    rz_cache_.num_threads = num_threads;
+    for (int seg = 0; seg < 2; ++seg) {
+      RzPrecondSegment& S = rz_cache_.segs[seg];
+      const int lo = splits[seg];
+      const int hi = splits[seg + 1];
+      const int Ms = hi - lo;
+      S.lo = lo;
+      S.hi = hi;
+      S.jmin = jmins[seg];
+      const size_t need = static_cast<size_t>(ns) * Ms;
+      S.cprime_r.assign(need, 0.0);
+      S.denom_r.assign(need, 0.0);
+      S.b_r.assign(need, 0.0);
+      S.cprime_z.assign(need, 0.0);
+      S.denom_z.assign(need, 0.0);
+      S.b_z.assign(need, 0.0);
+      if (Ms <= 0) continue;
+
+      if (single_thread_layout) {
+        // Factor directly from the strided solver arrays; only b has to be
+        // copied because the cached solver wants compact [j * Ms + k] rows.
+        TridiagonalFactorizeBatch(
+            ar.data() + lo, dr.data() + lo, br.data() + lo, Ms, S.jmin, jMax,
+            S.cprime_r.data(), S.denom_r.data(), s_.mnsize);
+        TridiagonalFactorizeBatch(
+            az.data() + lo, dz.data() + lo, bz.data() + lo, Ms, S.jmin, jMax,
+            S.cprime_z.data(), S.denom_z.data(), s_.mnsize);
+        for (int j = 0; j < jMax; ++j) {
+          const int row = j * Ms;
+          std::memcpy(S.b_r.data() + row, br.data() + j * s_.mnsize + lo,
+                      sizeof(double) * Ms);
+          std::memcpy(S.b_z.data() + row, bz.data() + j * s_.mnsize + lo,
+                      sizeof(double) * Ms);
+        }
+      } else {
+        arT.resize(need);
+        drT.resize(need);
+        brT.resize(need);
+        azT.resize(need);
+        dzT.resize(need);
+        bzT.resize(need);
+        for (int j = 0; j < ns; ++j) {
+          const int row = j * Ms;
+          for (int k = 0; k < Ms; ++k) {
+            const int mn = lo + k;
+            arT[row + k] = m_h_.all_ar(mn, j);
+            drT[row + k] = m_h_.all_dr(mn, j);
+            brT[row + k] = m_h_.all_br(mn, j);
+            azT[row + k] = m_h_.all_az(mn, j);
+            dzT[row + k] = m_h_.all_dz(mn, j);
+            bzT[row + k] = m_h_.all_bz(mn, j);
+          }
+        }
+        TridiagonalFactorizeBatch(arT.data(), drT.data(), brT.data(), Ms,
+                                  S.jmin, jMax, S.cprime_r.data(),
+                                  S.denom_r.data());
+        TridiagonalFactorizeBatch(azT.data(), dzT.data(), bzT.data(), Ms,
+                                  S.jmin, jMax, S.cprime_z.data(),
+                                  S.denom_z.data());
+        S.b_r = brT;
+        S.b_z = bzT;
+      }
+    }
+    rz_cache_.valid = true;
+  }
+
+  // Solve every basis on this thread's mode slice from the factored cache.
+  if (single_thread_layout) {
+    for (int seg = 0; seg < 2; ++seg) {
+      const RzPrecondSegment& S = rz_cache_.segs[seg];
+      const int lo = S.lo;
+      const int Ms = S.hi - S.lo;
+      if (Ms <= 0) continue;
+      for (int b = 0; b < s_.num_basis; ++b) {
+        TridiagonalSolveFactoredBatch(
+            S.cprime_r.data(), S.denom_r.data(), S.b_r.data(), Ms, S.jmin,
+            jMax, cR[b].data() + lo, /*rhs_stride=*/0, /*nRHS=*/1,
+            /*rhs_row_stride=*/s_.mnsize);
+        TridiagonalSolveFactoredBatch(
+            S.cprime_z.data(), S.denom_z.data(), S.b_z.data(), Ms, S.jmin,
+            jMax, cZ[b].data() + lo, /*rhs_stride=*/0, /*nRHS=*/1,
+            /*rhs_row_stride=*/s_.mnsize);
+      }
+    }
+  } else if (mnmax > mnmin) {
+    for (int seg = 0; seg < 2; ++seg) {
+      const RzPrecondSegment& S = rz_cache_.segs[seg];
+      const int lo = S.lo;
+      const int Ms = S.hi - S.lo;
+      if (Ms <= 0) continue;
+      const size_t rhs_stride = static_cast<size_t>(ns) * Ms;
+      rhsR.resize(rhs_stride * s_.num_basis);
+      rhsZ.resize(rhs_stride * s_.num_basis);
+      for (int b = 0; b < s_.num_basis; ++b) {
+        for (int j = 0; j < ns; ++j) {
+          const int row = j * Ms;
+          for (int k = 0; k < Ms; ++k) {
+            rhsR[static_cast<size_t>(b) * rhs_stride + row + k] =
+                m_h_.all_cr[lo + k](b, j);
+            rhsZ[static_cast<size_t>(b) * rhs_stride + row + k] =
+                m_h_.all_cz[lo + k](b, j);
+          }
+        }
+      }
+      TridiagonalSolveFactoredBatch(S.cprime_r.data(), S.denom_r.data(),
+                                    S.b_r.data(), Ms, S.jmin, jMax,
+                                    rhsR.data(), rhs_stride, s_.num_basis);
+      TridiagonalSolveFactoredBatch(S.cprime_z.data(), S.denom_z.data(),
+                                    S.b_z.data(), Ms, S.jmin, jMax,
+                                    rhsZ.data(), rhs_stride, s_.num_basis);
+      for (int b = 0; b < s_.num_basis; ++b) {
+        for (int j = 0; j < ns; ++j) {
+          const int row = j * Ms;
+          for (int k = 0; k < Ms; ++k) {
+            m_h_.all_cr[lo + k](b, j) =
+                rhsR[static_cast<size_t>(b) * rhs_stride + row + k];
+            m_h_.all_cz[lo + k](b, j) =
+                rhsZ[static_cast<size_t>(b) * rhs_stride + row + k];
+          }
+        }
+      }
+    }
+  }
+  if (!single_thread_layout) {
+#ifdef _OPENMP
+#pragma omp barrier
+#endif
+
     for (int mn = 0; mn < s_.mnsize; ++mn) {
-      int idx_mn = (jF - r_.nsMinF) * s_.mnsize + mn;
-      for (int idx_basis = 0; idx_basis < s_.num_basis; ++idx_basis) {
-        cR[idx_basis][idx_mn] = m_h_.all_cr[mn](idx_basis, jF);
-        cZ[idx_basis][idx_mn] = m_h_.all_cz[mn](idx_basis, jF);
-      }  // idx_basis
-    }  // mn
-  }  // jF
-
+      for (int b = 0; b < s_.num_basis; ++b) {
+        const RowMatrixXd& cr = m_h_.all_cr[mn];
+        const RowMatrixXd& cz = m_h_.all_cz[mn];
+        for (int jF = r_.nsMinF; jF < r_.nsMaxF; ++jF) {
+          const int idx_mn = (jF - r_.nsMinF) * s_.mnsize + mn;
+          cR[b][idx_mn] = cr(b, jF);
+          cZ[b][idx_mn] = cz(b, jF);
+        }
+      }
+    }
+  }
   return absl::OkStatus();
 }
 
@@ -4069,30 +4569,60 @@ void IdealMhdModel::applyLambdaPreconditioner(FourierForces& m_decomposed_f) {
   // The axis copies lambda_1 (FourierGeometry::extrapolateTowardsAxis), which
   // adds A_{1/2} / 4 to M_11; there is no half cell outside the LCFS.
   // The step is lambda_preconditioner_scale / lamscale^2 M^-1 F.
-  if (r_.get_thread_id() == 0) {
-    const int ns = m_fc_.ns;
-    const double step_scale = lambda_preconditioner_scale_ /
-                              (constants_.lamscale * constants_.lamscale);
-    for (int n = 1; n <= s_.ntor; ++n) {
-      const double tnn = n * s_.nfp * n * s_.nfp;
-      for (int jF = 1; jF < ns; ++jF) {
-        const double a_in = tnn * m_h_.lambda_b_half[jF];
-        const double a_out = tnn * m_h_.lambda_b_half[jF + 1];
-        m_h_.lambda_m0_b[jF] = 0.25 * a_in;
-        m_h_.lambda_m0_a[jF] = 0.25 * a_out;
-        m_h_.lambda_m0_d[jF] =
-            (0.25 + 0.5 * lambda_precondition_checkerboard_terms_) *
-            (a_in + a_out);
-      }  // jF
-      m_h_.lambda_m0_d[1] += 0.25 * tnn * m_h_.lambda_b_half[1];
-      TridiagonalSolveSerial(std::span<double>(m_h_.lambda_m0_a.data(), ns),
-                             std::span<double>(m_h_.lambda_m0_d.data(), ns),
-                             std::span<double>(m_h_.lambda_m0_b.data(), ns),
-                             m_h_.lambda_m0_c.row(n * num_m0_basis).data(), ns,
-                             /*jMin=*/1,
-                             /*jMax=*/ns, num_m0_basis);
-    }  // n
-    m_h_.lambda_m0_c *= step_scale;
+  const int ns = m_fc_.ns;
+  const double step_scale = lambda_preconditioner_scale_ /
+                            (constants_.lamscale * constants_.lamscale);
+  const double floor = lambda_precondition_checkerboard_terms_;
+  LambdaM0PrecondCache& C = lambda_m0_cache_;
+  if (!C.valid || C.ns != ns || C.floor != floor ||
+      C.num_threads != r_.get_num_threads()) {
+    // M_base is independent of n (M_n = tnn * M_base); build and factorize the
+    // 1D ns-sized system once per thread, no shared writes.
+    C.b.assign(static_cast<size_t>(ns), 0.0);
+    C.cprime.assign(static_cast<size_t>(ns), 0.0);
+    C.denom.assign(static_cast<size_t>(ns), 0.0);
+    std::vector<double> a(static_cast<size_t>(ns), 0.0);
+    std::vector<double> d(static_cast<size_t>(ns), 0.0);
+    for (int j = 1; j < ns; ++j) {
+      const double a_in = m_h_.lambda_b_half[j];
+      const double a_out = m_h_.lambda_b_half[j + 1];
+      C.b[j] = 0.25 * a_in;
+      a[j] = 0.25 * a_out;
+      d[j] = (0.25 + 0.5 * floor) * (a_in + a_out);
+    }
+    d[1] += 0.25 * m_h_.lambda_b_half[1];
+    C.denom[1] = d[1];
+    C.cprime[1] = (1 < ns - 1) ? a[1] / C.denom[1] : 0.0;
+    for (int j = 2; j < ns; ++j) {
+      const double denom = d[j] - C.cprime[j - 1] * C.b[j];
+      C.denom[j] = denom;
+      C.cprime[j] = (j < ns - 1) ? a[j] / denom : 0.0;
+    }
+    C.valid = true;
+    C.ns = ns;
+    C.num_threads = r_.get_num_threads();
+    C.floor = floor;
+  }
+
+  const int tid = r_.get_thread_id();
+  const int nthreads = r_.get_num_threads();
+  for (int n = 1 + tid; n <= s_.ntor; n += nthreads) {
+    const double tnn = static_cast<double>(n) * s_.nfp * n * s_.nfp;
+    const double scale = step_scale / tnn;
+    for (int basis = 0; basis < num_m0_basis; ++basis) {
+      double* rhs = m_h_.lambda_m0_c.row(n * num_m0_basis + basis).data();
+      rhs[1] /= C.denom[1];
+      for (int j = 2; j < ns; ++j) {
+        rhs[j] = (rhs[j] - rhs[j - 1] * C.b[j]) / C.denom[j];
+      }
+      for (int j = ns - 2; j >= 1; --j) {
+        rhs[j] -= C.cprime[j] * rhs[j + 1];
+      }
+      for (int j = 1; j < ns; ++j) {
+        rhs[j] *= scale;
+      }
+      rhs[0] = 0.0;
+    }
   }
 #ifdef _OPENMP
 #pragma omp barrier

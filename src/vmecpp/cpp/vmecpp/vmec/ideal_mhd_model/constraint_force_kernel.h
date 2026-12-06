@@ -19,9 +19,11 @@ namespace vmecpp {
 // No constraint on the axis (it has no poloidal angle), so the axis surface is
 // skipped, matching deAliasConstraintForce.
 inline void ComputeEffectiveConstraintForce(
-    const double* rCon, const double* rCon0, const double* zCon,
-    const double* zCon0, const double* ruFull, const double* zuFull, int nZnT,
-    int nsMinF, int nsMaxFIncludingLcfs, double* gConEff) {
+    const double* __restrict__ rCon, const double* __restrict__ rCon0,
+    const double* __restrict__ zCon, const double* __restrict__ zCon0,
+    const double* __restrict__ ruFull, const double* __restrict__ zuFull,
+    int nZnT, int nsMinF, int nsMaxFIncludingLcfs,
+    double* __restrict__ gConEff) {
   int jMin = 0;
   if (nsMinF == 0) {
     jMin = 1;
@@ -38,27 +40,52 @@ inline void ComputeEffectiveConstraintForce(
 // Add the bandpass-filtered constraint force gCon back into the MHD R/Z forces
 // (brmn, bzmn) and write the constraint-force outputs (frcon, fzcon).
 inline void AddConstraintForces(
-    const double* rCon, const double* rCon0, const double* zCon,
-    const double* zCon0, const double* ruFull, const double* zuFull,
-    const double* gCon, const double* sqrtSF, int nZnT, int nsMinF, int nsMinF1,
-    int nsMaxF, double* brmn_e, double* brmn_o, double* bzmn_e, double* bzmn_o,
-    double* frcon_e, double* frcon_o, double* fzcon_e, double* fzcon_o) {
+    const double* __restrict__ rCon, const double* __restrict__ rCon0,
+    const double* __restrict__ zCon, const double* __restrict__ zCon0,
+    const double* __restrict__ ruFull, const double* __restrict__ zuFull,
+    const double* __restrict__ gCon, const double* __restrict__ sqrtSF,
+    int nZnT, int nsMinF, int nsMinF1, int nsMaxF,
+    double* __restrict__ brmn_e, double* __restrict__ brmn_o,
+    double* __restrict__ bzmn_e, double* __restrict__ bzmn_o,
+    double* __restrict__ frcon_e, double* __restrict__ frcon_o,
+    double* __restrict__ fzcon_e, double* __restrict__ fzcon_o) {
   for (int jF = nsMinF; jF < nsMaxF; ++jF) {
+    const int base = (jF - nsMinF) * nZnT;
+    const double sF = sqrtSF[jF - nsMinF1];
+
+    const double* __restrict__ rCon_p = rCon + base;
+    const double* __restrict__ rCon0_p = rCon0 + base;
+    const double* __restrict__ zCon_p = zCon + base;
+    const double* __restrict__ zCon0_p = zCon0 + base;
+    const double* __restrict__ ruFull_p = ruFull + base;
+    const double* __restrict__ zuFull_p = zuFull + base;
+    const double* __restrict__ gCon_p = gCon + base;
+
+    double* __restrict__ brmn_e_p = brmn_e + base;
+    double* __restrict__ brmn_o_p = brmn_o + base;
+    double* __restrict__ bzmn_e_p = bzmn_e + base;
+    double* __restrict__ bzmn_o_p = bzmn_o + base;
+    double* __restrict__ frcon_e_p = frcon_e + base;
+    double* __restrict__ frcon_o_p = frcon_o + base;
+    double* __restrict__ fzcon_e_p = fzcon_e + base;
+    double* __restrict__ fzcon_o_p = fzcon_o + base;
+
     for (int kl = 0; kl < nZnT; ++kl) {
-      int idx_kl = (jF - nsMinF) * nZnT + kl;
+      const double gCon_kl = gCon_p[kl];
+      const double brcon = (rCon_p[kl] - rCon0_p[kl]) * gCon_kl;
+      const double bzcon = (zCon_p[kl] - zCon0_p[kl]) * gCon_kl;
 
-      double brcon = (rCon[idx_kl] - rCon0[idx_kl]) * gCon[idx_kl];
-      double bzcon = (zCon[idx_kl] - zCon0[idx_kl]) * gCon[idx_kl];
+      brmn_e_p[kl] += brcon;
+      bzmn_e_p[kl] += bzcon;
+      brmn_o_p[kl] += brcon * sF;
+      bzmn_o_p[kl] += bzcon * sF;
 
-      brmn_e[idx_kl] += brcon;
-      bzmn_e[idx_kl] += bzcon;
-      brmn_o[idx_kl] += brcon * sqrtSF[jF - nsMinF1];
-      bzmn_o[idx_kl] += bzcon * sqrtSF[jF - nsMinF1];
-
-      frcon_e[idx_kl] = ruFull[idx_kl] * gCon[idx_kl];
-      fzcon_e[idx_kl] = zuFull[idx_kl] * gCon[idx_kl];
-      frcon_o[idx_kl] = frcon_e[idx_kl] * sqrtSF[jF - nsMinF1];
-      fzcon_o[idx_kl] = fzcon_e[idx_kl] * sqrtSF[jF - nsMinF1];
+      const double frcon_e_kl = ruFull_p[kl] * gCon_kl;
+      const double fzcon_e_kl = zuFull_p[kl] * gCon_kl;
+      frcon_e_p[kl] = frcon_e_kl;
+      fzcon_e_p[kl] = fzcon_e_kl;
+      frcon_o_p[kl] = frcon_e_kl * sF;
+      fzcon_o_p[kl] = fzcon_e_kl * sF;
     }  // kl
   }  // jF
 }

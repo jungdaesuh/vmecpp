@@ -97,8 +97,8 @@ runs:
     # --benchmark_format=json, and merges their output into a single
     # cpp_benchmark_results.json (schema: {"context": ..., "benchmarks": [...]})
     # for the conversion step below. Entries with "error_occurred" (e.g. an
-    # FFT-path benchmark skipped because no FFTX codelet exists for that
-    # resolution) are dropped: they carry no valid timing to track.
+    # FFT-path benchmark skipped when the FFT backend is disabled) are dropped:
+    # they carry no valid timing to track.
 
     - name: Run C++ microbenchmarks
       shell: bash
