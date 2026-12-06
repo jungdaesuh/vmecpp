@@ -663,11 +663,21 @@ void Vmec::SetupVacuumSolvers() {
   // solve is a full update, so no state of the previous solvers is needed.
   vac_num_threads_ = vac_num_threads;
 
-  vacuum_reduce_slots_.setZero(static_cast<Eigen::Index>(vac_num_threads_) *
-                               matrixShare.size());
+  // Destroy existing vacuum solvers before replacing tp_vac_ or resizing
+  // vacuum_reduce_slots_, because solvers hold references/spans to both.
+  fb_vac_.clear();
+  tp_vac_.clear();
 
-  fb_vac_.resize(vac_num_threads_);
+  // Fused runs only reduce bvecShare (vac_num_threads_ * bvecShare.size()) and
+  // Nestor/OnlyCoils scalars (2 * vac_num_threads_ + 2). Legacy checkpoint
+  // BuildMatrix() lazily allocates its own matrix reduction buffer.
+  const Eigen::Index min_reduce_slots = std::max<Eigen::Index>(
+      static_cast<Eigen::Index>(vac_num_threads_) * bvecShare.size(),
+      static_cast<Eigen::Index>(2) * vac_num_threads_ + 2);
+  vacuum_reduce_slots_.setZero(min_reduce_slots);
+
   tp_vac_.resize(vac_num_threads_);
+  fb_vac_.resize(vac_num_threads_);
 
   for (int vac_thread_id = 0; vac_thread_id < vac_num_threads_;
        ++vac_thread_id) {

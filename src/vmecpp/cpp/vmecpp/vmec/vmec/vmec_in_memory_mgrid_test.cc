@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 #include <netcdf.h>
 
+#include <cmath>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -590,4 +591,30 @@ TEST(TestVmec, EdgePressureIsBalancedByTheMagneticPressureJump) {
   EXPECT_NEAR(magnetic_pressure_jump, mu0_edge_pressure,
               0.05 * mu0_edge_pressure);
   EXPECT_LT(std::abs(total_pressure_jump), 0.02 * mu0_edge_pressure);
+}
+
+// Regression test: rebuilding the vacuum solver team across multigrid steps
+// when max_threads > ns_array[0] / 2 (raising vac_num_threads_ from 3 to 7)
+// and tearing down Vmec afterward must not dereference freed
+// TangentialPartitioning objects under ASan.
+TEST(TestVmec, MultigridFreeBoundaryRebuildsVacuumTeamCleanly) {
+  const absl::StatusOr<std::string> indata_json =
+      ReadFile("vmecpp/test_data/cth_like_free_bdy.json");
+  ASSERT_TRUE(indata_json.ok());
+  absl::StatusOr<VmecINDATA> maybe_indata = VmecINDATA::FromJson(*indata_json);
+  ASSERT_TRUE(maybe_indata.ok());
+  VmecINDATA indata = maybe_indata.value();
+  indata.ns_array = Eigen::VectorXi(2);
+  indata.ns_array << 7, 15;
+  indata.niter_array = Eigen::VectorXi(2);
+  indata.niter_array << 200, 1000;
+  indata.ftol_array = Eigen::VectorXd(2);
+  indata.ftol_array << 1e-6, 1e-10;
+  indata.mgrid_file = "vmecpp/test_data/mgrid_cth_like.nc";
+
+  const auto output = vmecpp::run(indata, /*initial_state=*/std::nullopt,
+                                  /*max_threads=*/8,
+                                  vmecpp::OutputMode::kSilent);
+  ASSERT_TRUE(output.ok()) << output.status();
+  EXPECT_TRUE(std::isfinite(output->wout.volume));
 }

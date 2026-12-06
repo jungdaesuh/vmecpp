@@ -110,6 +110,7 @@ class LaplaceSolver {
   // ----------------
 
   int numLocal;
+  int thread_id_ = -1;
 
   // Pre-computed scaled Fourier basis matrices.
   Eigen::MatrixXd cosnv_scaled;

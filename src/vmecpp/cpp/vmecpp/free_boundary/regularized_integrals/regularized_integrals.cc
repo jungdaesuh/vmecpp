@@ -495,23 +495,25 @@ void RegularizedIntegrals::updateFused(
           const double tu = tanu[delta_l];
           const double tu2 = tanu2_[delta_l];
 
-          double ga1 = sg_.guu[klpRel] * tu2 + sg_.guv[klpRel] * tu * tanv_p +
-                       sg_.gvv[klpRel] * tanv_p2;
-          double ga2 = sg_.auu[klpRel] * tu2 + sg_.auv[klpRel] * tu * tanv_p +
-                       sg_.avv[klpRel] * tanv_p2;
-          ga2 /= ga1;
-          ga1 = 1.0 / std::sqrt(ga1);
+          const double ga1_raw = sg_.guu[klpRel] * tu2 +
+                                 sg_.guv[klpRel] * tu * tanv_p +
+                                 sg_.gvv[klpRel] * tanv_p2;
+          const double ga2_raw = sg_.auu[klpRel] * tu2 +
+                                 sg_.auv[klpRel] * tu * tanv_p +
+                                 sg_.avv[klpRel] * tanv_p2;
+          const double ga1 = 1.0 / std::sqrt(ga1_raw);
+          const double ga1_ga2 = ga2_raw * (ga1 * (ga1 * ga1));
 
-          const double ftemp =
-              1.0 /
-              (gsave[kl] - 2 * (xper * sg_.rcosuv[kl] + yper * sg_.rsinuv[kl]));
-          const double htemp = std::sqrt(ftemp);
+          const double denom =
+              gsave[kl] - 2 * (xper * sg_.rcosuv[kl] + yper * sg_.rsinuv[kl]);
+          const double htemp = 1.0 / std::sqrt(denom);
+          const double ftemp = htemp * htemp;
 
           gp[kl] +=
               toroidal_measure * (htemp * ftemp *
                                       (sg_.rcosuv[kl] * sxsave +
                                        sg_.rsinuv[kl] * sysave + dsave[kl]) -
-                                  ga1 * ga2);
+                                  ga1_ga2);
           gstore[kl] += bexni * toroidal_measure * (htemp - ga1);
         }  // kl
       }  // p
@@ -622,6 +624,15 @@ void RegularizedIntegrals::updateFused(
         const double auv_p = sg_.auv[klpRel];
         const double avv_p = sg_.avv[klpRel];
 
+        const double* __restrict__ gsave_p = gsave.data();
+        const double* __restrict__ dsave_p = dsave.data();
+        const double* __restrict__ rcos_p = sg_.rcosuv.data();
+        const double* __restrict__ rsin_p = sg_.rsinuv.data();
+        const double* __restrict__ tanv_p = tanv.data();
+        const double* __restrict__ tanv2_p = tanv2_.data();
+        double* __restrict__ gstore_p = gstore.data();
+        double* __restrict__ gp_p = gp;
+
         for (int l = 0; l < s_.nThetaEven; ++l) {
           const int delta_l = (l >= lp) ? (l - lp) : (l - lp + s_.nThetaEven);
           const double tu = tanu[delta_l];
@@ -632,54 +643,51 @@ void RegularizedIntegrals::updateFused(
           const double auv_tu = auv_p * tu;
 
           const int kl_base = l * s_.nZeta;
-          const bool skip_kp = (l == lp);
+          const int k_hi_start = (l == lp) ? (kp + 1) : kp;
 
           for (int k = 0; k < kp; ++k) {
             const int dk = k - kp + s_.nZeta;
-            const double tv = tanv[dk];
-            const double tv2 = tanv2_[dk];
-            double ga1 = guu_tu2 + guv_tu * tv + gvv_p * tv2;
-            double ga2 = auu_tu2 + auv_tu * tv + avv_p * tv2;
-            ga2 /= ga1;
-            ga1 = 1.0 / std::sqrt(ga1);
+            const double tv = tanv_p[dk];
+            const double tv2 = tanv2_p[dk];
+            const double ga1_raw = guu_tu2 + guv_tu * tv + gvv_p * tv2;
+            const double ga2_raw = auu_tu2 + auv_tu * tv + avv_p * tv2;
+            const double ga1 = 1.0 / std::sqrt(ga1_raw);
+            const double ga1_ga2 = ga2_raw * (ga1 * (ga1 * ga1));
 
             const int kl = kl_base + k;
-            const double ftemp =
-                1.0 / (gsave[kl] -
-                       2 * (xper * sg_.rcosuv[kl] + yper * sg_.rsinuv[kl]));
-            const double htemp = std::sqrt(ftemp);
-            gp[kl] += twopidivnfp *
-                      (htemp * ftemp *
-                           (sg_.rcosuv[kl] * sxsave + sg_.rsinuv[kl] * sysave +
-                            dsave[kl]) -
-                       ga1 * ga2);
-            gstore[kl] += bexni * twopidivnfp * (htemp - ga1);
+            const double denom =
+                gsave_p[kl] - 2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]);
+            const double htemp = 1.0 / std::sqrt(denom);
+            const double ftemp = htemp * htemp;
+            gp_p[kl] += twopidivnfp *
+                        (htemp * ftemp *
+                             (rcos_p[kl] * sxsave + rsin_p[kl] * sysave +
+                              dsave_p[kl]) -
+                         ga1_ga2);
+            gstore_p[kl] += bexni * twopidivnfp * (htemp - ga1);
           }  // k < kp
 
-          for (int k = kp; k < s_.nZeta; ++k) {
-            if (skip_kp && k == kp) {
-              continue;
-            }
+          for (int k = k_hi_start; k < s_.nZeta; ++k) {
             const int dk = k - kp;
-            const double tv = tanv[dk];
-            const double tv2 = tanv2_[dk];
-            double ga1 = guu_tu2 + guv_tu * tv + gvv_p * tv2;
-            double ga2 = auu_tu2 + auv_tu * tv + avv_p * tv2;
-            ga2 /= ga1;
-            ga1 = 1.0 / std::sqrt(ga1);
+            const double tv = tanv_p[dk];
+            const double tv2 = tanv2_p[dk];
+            const double ga1_raw = guu_tu2 + guv_tu * tv + gvv_p * tv2;
+            const double ga2_raw = auu_tu2 + auv_tu * tv + avv_p * tv2;
+            const double ga1 = 1.0 / std::sqrt(ga1_raw);
+            const double ga1_ga2 = ga2_raw * (ga1 * (ga1 * ga1));
 
             const int kl = kl_base + k;
-            const double ftemp =
-                1.0 / (gsave[kl] -
-                       2 * (xper * sg_.rcosuv[kl] + yper * sg_.rsinuv[kl]));
-            const double htemp = std::sqrt(ftemp);
-            gp[kl] += twopidivnfp *
-                      (htemp * ftemp *
-                           (sg_.rcosuv[kl] * sxsave + sg_.rsinuv[kl] * sysave +
-                            dsave[kl]) -
-                       ga1 * ga2);
-            gstore[kl] += bexni * twopidivnfp * (htemp - ga1);
-          }  // k >= kp
+            const double denom =
+                gsave_p[kl] - 2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]);
+            const double htemp = 1.0 / std::sqrt(denom);
+            const double ftemp = htemp * htemp;
+            gp_p[kl] += twopidivnfp *
+                        (htemp * ftemp *
+                             (rcos_p[kl] * sxsave + rsin_p[kl] * sysave +
+                              dsave_p[kl]) -
+                         ga1_ga2);
+            gstore_p[kl] += bexni * twopidivnfp * (htemp - ga1);
+          }  // k >= k_hi_start
         }  // l
 
         // Kink corrections on u - u' = pi and v - v' = pi (#1070).
@@ -767,10 +775,10 @@ void RegularizedIntegrals::updateFused(
               (sg_.snr[klpRel] * yper + sg_.snv[klpRel] * xper) / sg_.r1b[klp];
 
           for (int kl = 0; kl < theta_by_nzeta; ++kl) {
-            const double ftemp =
-                1.0 / (gsave_p[kl] -
-                       2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]));
-            const double htemp = std::sqrt(ftemp);
+            const double denom =
+                gsave_p[kl] - 2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]);
+            const double htemp = 1.0 / std::sqrt(denom);
+            const double ftemp = htemp * htemp;
             gp[kl] += twopidivnfp * htemp * ftemp *
                       (rcos_p[kl] * sxsave + rsin_p[kl] * sysave + dsave_p[kl]);
             gstore_p[kl] += bexni * twopidivnfp * htemp;
