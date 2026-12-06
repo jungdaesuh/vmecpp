@@ -2,7 +2,7 @@
 # <info@proximafusion.com>
 #
 # SPDX-License-Identifier: MIT
-"""Milestone 2B plasma hot-path regression tests.
+"""Plasma hot-path regression tests.
 
 Covers the general PocketFFT toroidal backend, the GEMM poloidal transforms,
 preconditioner cache invalidation, ncurr=0/1 force loops, lasym, and the

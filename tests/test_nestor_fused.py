@@ -97,6 +97,23 @@ def test_repeated_runs_same_process():
     _assert_output_parity(second, first, vmec_input)
 
 
+def test_multigrid_free_boundary_vacuum_team_rebuild():
+    """Rebuilding the vacuum team when num_threads grows across multigrid steps."""
+    vmec_input = _load("cth_like_free_bdy.json", "mgrid_cth_like.nc")
+    # ns=7 caps num_threads to 3 while ns=15 raises it to 7 under max_threads=8,
+    # forcing Vmec::SetupVacuumSolvers() to rebuild fb_vac_ and tp_vac_.
+    vmec_input = vmec_input.model_copy(
+        update={
+            "ns_array": np.array([7, 15], dtype=np.int64),
+            "niter_array": np.array([200, 1000], dtype=np.int64),
+            "ftol_array": np.array([1e-6, 1e-10], dtype=np.float64),
+        }
+    )
+    reference = _run(vmec_input, max_threads=1)
+    actual = _run(vmec_input, max_threads=8)
+    _assert_output_parity(actual, reference, vmec_input)
+
+
 def test_openblas_thread_count_preserved():
     """The OpenBLAS thread guard restores the caller's previous thread count."""
     try:

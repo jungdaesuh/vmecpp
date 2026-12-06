@@ -502,8 +502,10 @@ class Vmec {
   std::vector<std::unique_ptr<RadialPartitioning>> r_;
   std::vector<std::unique_ptr<ThreadLocalStorage>> ls_;
   std::vector<std::unique_ptr<RadialProfiles>> p_;
-  std::vector<std::unique_ptr<FreeBoundaryBase>> fb_vac_;
+  // Declare tp_vac_ before fb_vac_ so ~Vmec destroys vacuum solvers before the
+  // TangentialPartitioning objects they reference.
   std::vector<std::unique_ptr<TangentialPartitioning>> tp_vac_;
+  std::vector<std::unique_ptr<FreeBoundaryBase>> fb_vac_;
   std::vector<std::unique_ptr<IdealMhdModel>> m_;
   std::vector<std::unique_ptr<FourierGeometry>> decomposed_x_;
   std::vector<std::unique_ptr<FourierGeometry>> physical_x_backup_;
@@ -524,8 +526,9 @@ class Vmec {
   // why this must be a single object rather than a per-thread member.
   Eigen::PartialPivLU<Eigen::MatrixXd> lu_decomposition;
   Eigen::VectorXd bvecShare;
-  // One row per vacuum thread for SumOverThreads, wide enough for the widest
-  // sum of the vacuum team, which is the response matrix.
+  // Shared reduction scratch for the vacuum team, sized for bvecShare and
+  // Nestor/OnlyCoils scalar reductions (legacy checkpoint BuildMatrix() lazily
+  // allocates its own full-matrix buffer).
   Eigen::VectorXd vacuum_reduce_slots_;
 
  private:

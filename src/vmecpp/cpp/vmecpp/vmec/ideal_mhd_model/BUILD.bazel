@@ -2,12 +2,12 @@
 #
 # SPDX-License-Identifier: MIT
 
-# FFTX is an optional dependency.  Pass `--define=fftx=no` (e.g. on platforms
-# where FFTX/SPIRAL kernels are unavailable) to compile out the FFT path;
-# IdealMhdModel then falls back to the partial-DFT routine.
+# PocketFFT is enabled by default for toroidal transforms. Pass
+# `--define=pocketfft=no` to compile out the FFT path; IdealMhdModel then falls
+# back to the partial-DFT routine.
 config_setting(
-    name = "fftx_disabled",
-    values = {"define": "fftx=no"},
+    name = "pocketfft_disabled",
+    values = {"define": "pocketfft=no"},
 )
 
 cc_library(
@@ -33,12 +33,11 @@ cc_library(
     srcs = ["fft_toroidal.cc"],
     hdrs = ["fft_toroidal.h", "dft_data.h"],
     visibility = ["//visibility:public"],
-    defines = ["VMECPP_USE_POCKETFFT"] + select({
-        ":fftx_disabled": [],
-        "//conditions:default": ["VMECPP_USE_FFTX"],
+    defines = select({
+        ":pocketfft_disabled": [],
+        "//conditions:default": ["VMECPP_USE_POCKETFFT"],
     }),
     deps = [
-        "//third_party/pocketfft:pocketfft",
         "//vmecpp/common/flow_control:flow_control",
         "//vmecpp/common/fourier_basis_fast_poloidal",
         "//vmecpp/common/sizes:sizes",
@@ -50,18 +49,17 @@ cc_library(
         "@abseil-cpp//absl/algorithm:container",
         "@eigen",
     ] + select({
-        ":fftx_disabled": [],
-        "//conditions:default": ["//third_party/fftx_codelets:fftx_codelets"],
+        ":pocketfft_disabled": [],
+        "//conditions:default": ["//third_party/pocketfft:pocketfft"],
     }),
 )
 
 cc_test(
     name = "fft_toroidal_test",
     srcs = ["fft_toroidal_test.cc"],
-    # Numerical equivalence test for FFT vs DFT path; only meaningful when
-    # FFTX is available.  Disabled when fftx=no.
+    # Numerical equivalence test for FFT vs DFT path; disabled when pocketfft=no.
     target_compatible_with = select({
-        ":fftx_disabled": ["@platforms//:incompatible"],
+        ":pocketfft_disabled": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
     deps = [

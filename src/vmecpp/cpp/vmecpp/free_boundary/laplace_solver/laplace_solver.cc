@@ -35,8 +35,14 @@ namespace vmecpp {
 
 struct LaplaceTeamState {
   std::vector<LaplaceSolver*> solvers;
+#ifdef VMECPP_USE_LAPACK
+  std::vector<double> lu_matrix;
   std::vector<int> ipiv;
   int lu_dim = 0;
+#endif
+  // Lazily sized on the legacy staged BuildMatrix() path when the caller
+  // supplies a compact reduce_slots_ span sized only for the fused path.
+  Eigen::VectorXd legacy_matrix_reduce_slots;
 };
 
 namespace {
@@ -125,7 +131,8 @@ LaplaceSolver::LaplaceSolver(
       matrixShare(matrixShare),
       lu_decomposition_(lu_decomposition),
       bvecShare(bvecShare),
-      reduce_slots_(reduce_slots) {
+      reduce_slots_(reduce_slots),
+      thread_id_(tp_.get_thread_id()) {
   numLocal = tp_.ztMax - tp_.ztMin;
 
   const int mnpd = (2 * nf + 1) * (mf + 1);
@@ -285,8 +292,12 @@ LaplaceSolver::LaplaceSolver(
     }
     if (static_cast<int>(team_->solvers.size()) != num_threads) {
       team_->solvers.assign(num_threads, nullptr);
+#ifdef VMECPP_USE_LAPACK
+      team_->lu_matrix.clear();
       team_->ipiv.clear();
       team_->lu_dim = 0;
+#endif
+      team_->legacy_matrix_reduce_slots.resize(0);
     }
     team_->solvers[thread_id] = this;
   }
@@ -296,11 +307,10 @@ LaplaceSolver::~LaplaceSolver() {
   {
     std::lock_guard<std::mutex> lock(g_team_mutex);
     if (team_ != nullptr) {
-      const int thread_id = tp_.get_thread_id();
-      if (thread_id >= 0 &&
-          thread_id < static_cast<int>(team_->solvers.size()) &&
-          team_->solvers[thread_id] == this) {
-        team_->solvers[thread_id] = nullptr;
+      if (thread_id_ >= 0 &&
+          thread_id_ < static_cast<int>(team_->solvers.size()) &&
+          team_->solvers[thread_id_] == this) {
+        team_->solvers[thread_id_] = nullptr;
       }
     }
   }
@@ -508,9 +518,9 @@ void LaplaceSolver::AssembleMatrixRowPartitioned() {
         as_n_.setZero();
         for (int u = 0; u < num_threads; ++u) {
           const LaplaceSolver* src = team_->solvers[u];
-          if (src == nullptr) {
-            continue;
-          }
+          CHECK(src != nullptr)
+              << "missing LaplaceSolver team member " << u << " of "
+              << num_threads;
           for (int l_local = 0; l_local < src->num_l_owned_; ++l_local) {
             const int l = src->l_min_ + l_local;
             if (l >= s_.nThetaEff) {
@@ -935,7 +945,27 @@ void LaplaceSolver::BuildMatrix() {
   EnsureLegacyAmats();
 
   const int matrix_size = mnpd_dim * mnpd_dim;
-  double* const slot = reduce_slots_.data() + tp_.get_thread_id() * matrix_size;
+  const int num_threads = tp_.get_num_threads();
+  const int thread_id = tp_.get_thread_id();
+  const std::size_t needed =
+      static_cast<std::size_t>(num_threads) * matrix_size;
+  double* reduce_base = reduce_slots_.data();
+  if (reduce_slots_.size() < needed) {
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+    {
+      if (static_cast<std::size_t>(team_->legacy_matrix_reduce_slots.size()) <
+          needed) {
+        team_->legacy_matrix_reduce_slots.resize(
+            static_cast<Eigen::Index>(needed));
+      }
+    }
+    // Implicit barrier at the end of omp single publishes the buffer.
+    reduce_base = team_->legacy_matrix_reduce_slots.data();
+  }
+  double* const slot =
+      reduce_base + static_cast<std::size_t>(thread_id) * matrix_size;
   std::fill_n(slot, matrix_size, 0.0);
   if (!s_.lasym) {
     Eigen::Map<Eigen::VectorXd> slot_map(slot, mnpd * mnpd);
@@ -952,8 +982,8 @@ void LaplaceSolver::BuildMatrix() {
       }
     }
   }
-  SumOverThreads(slot, matrix_size, tp_.get_thread_id(), tp_.get_num_threads(),
-                 reduce_slots_.data(), matrixShare.data());
+  SumOverThreads(slot, matrix_size, thread_id, num_threads, reduce_base,
+                 matrixShare.data());
 
 #ifdef _OPENMP
 #pragma omp single
@@ -998,13 +1028,16 @@ void LaplaceSolver::DecomposeMatrix() {
   if (mnpd_dim <= 0) {
     return;
   }
+  const std::size_t mat_elems =
+      static_cast<std::size_t>(mnpd_dim) * mnpd_dim;
+  team_->lu_matrix.assign(matrixShare.data(), matrixShare.data() + mat_elems);
   team_->ipiv.resize(mnpd_dim);
   team_->lu_dim = mnpd_dim;
   const int blas_threads =
       (mnpd_dim >= 128) ? std::max(1, tp_.get_num_threads()) : 1;
   OpenBlasThreadGuard guard(blas_threads);
   int info = 0;
-  dgetrf_(&mnpd_dim, &mnpd_dim, matrixShare.data(), &mnpd_dim,
+  dgetrf_(&mnpd_dim, &mnpd_dim, team_->lu_matrix.data(), &mnpd_dim,
           team_->ipiv.data(), &info);
   CHECK_EQ(info, 0) << "singular matrix in LaplaceSolver::DecomposeMatrix "
                        "(dgetrf info="
@@ -1026,7 +1059,12 @@ void LaplaceSolver::SolveForPotential(
   const int mnpd_dim = s_.lasym ? 2 * mnpd : mnpd;
   const double inv_nfp = 1.0 / s_.nfp;
 
-  double* const slot = reduce_slots_.data() + tp_.get_thread_id() * mnpd_dim;
+  const int num_threads = tp_.get_num_threads();
+  const int thread_id = tp_.get_thread_id();
+  CHECK_GE(reduce_slots_.size(),
+           static_cast<std::size_t>(num_threads) * mnpd_dim);
+  double* const slot =
+      reduce_slots_.data() + static_cast<std::size_t>(thread_id) * mnpd_dim;
   std::fill_n(slot, mnpd_dim, 0.0);
   {
     Eigen::Map<Eigen::VectorXd> slot_sin(slot, mnpd);
@@ -1064,7 +1102,7 @@ void LaplaceSolver::SolveForPotential(
     char trans = 'N';
     int nrhs = 1;
     int info = 0;
-    dgetrs_(&trans, &mnpd_dim, &nrhs, matrixShare.data(), &mnpd_dim,
+    dgetrs_(&trans, &mnpd_dim, &nrhs, team_->lu_matrix.data(), &mnpd_dim,
             team_->ipiv.data(), bvecShare.data(), &mnpd_dim, &info);
     CHECK_EQ(info, 0) << "LaplaceSolver::SolveForPotential dgetrs failed "
                          "(info="
