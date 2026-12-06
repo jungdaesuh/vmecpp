@@ -10,8 +10,10 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-set(CMAKE_CXX_FLAGS "-fPIC -Wall -Wextra")
+# Preserve flags supplied by the caller/package manager; never clobber them.
+string(APPEND CMAKE_CXX_FLAGS " -fPIC -Wall -Wextra")
 set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g")
+# Double-precision C++ solver; -ffast-math is never enabled.
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG -fno-math-errno")
 
 # LTO: cross-TU inlining and dead-code elimination, ~1/3 smaller binaries.
@@ -173,10 +175,10 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(eigen)
 include_directories(${eigen_SOURCE_DIR})
 # The only dense linear solve in this project (LaplaceSolver::DecomposeMatrix/
-# SolveForPotential) uses Eigen::PartialPivLU, which is pure C++ with no
-# external LAPACK/BLAS dependency as long as EIGEN_USE_LAPACKE/EIGEN_USE_BLAS/
-# EIGEN_USE_MKL are never defined. Do not define those macros without
-# reintroducing an explicit LAPACK/BLAS dependency here.
+# SolveForPotential) defaults to Eigen::PartialPivLU, which is pure C++ with no
+# external LAPACK/BLAS dependency (EIGEN_USE_LAPACKE/EIGEN_USE_BLAS/
+# EIGEN_USE_MKL are never defined). Opt-in -DVMECPP_USE_LAPACK=ON links
+# LAPACK for dgetrf_/dgetrs_ directly inside LaplaceSolver.
 
 FetchContent_Declare(nlohmann_json URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz)
 FetchContent_MakeAvailable(nlohmann_json)
@@ -225,6 +227,22 @@ include_directories(${PROJECT_SOURCE_DIR}/src/vmecpp/cpp)
 # Assemble the VMEC++ source tree.
 # Start out with ABSCAB sources - no need for a separate library for ABSCAB.
 set(vmecpp_sources ${abscab_sources})
+option(VMECPP_USE_POCKETFFT
+       "Use PocketFFT for general SIMD-batched toroidal transforms" ON)
+if(VMECPP_USE_POCKETFFT)
+  include_directories(${PROJECT_SOURCE_DIR}/src/vmecpp/cpp/third_party/pocketfft)
+endif()
+option(VMECPP_USE_LAPACK
+       "Opt-in BLAS/LAPACK backend for NESTOR dense LU (OFF keeps pure Eigen)"
+       OFF)
+if(VMECPP_USE_LAPACK)
+  find_package(LAPACK)
+  if(LAPACK_FOUND)
+    message(STATUS "LAPACK found: ${LAPACK_LIBRARIES}")
+  else()
+    message(STATUS "LAPACK not found; NESTOR dense LU stays on Eigen")
+  endif()
+endif()
 add_subdirectory(src)
 
 # The computation core, built once per target ISA. Variants share one SONAME and
@@ -248,17 +266,16 @@ function(vmecpp_add_core target)
     absl::log_initialize absl::log_globals
     absl::string_view absl::check absl::status absl::statusor)
 
-  if(VMECPP_USE_FFTX)
-    # Built per variant: the codelets must match the ISA of the core linking them.
-    add_library(${target}_fftx STATIC ${_fftx_iprdft_srcs} ${_fftx_prdft_srcs})
-    target_include_directories(${target}_fftx PUBLIC
-      "${_fftx_dir}"                                                 # for <include/omega64.h>
-      "${_fftx_dir}/include"                                         # for fftx_minimal.hpp
-      "${_fftx_dir}/lib_fftx_iprdftbat_cpu_srcs"
-      "${_fftx_dir}/lib_fftx_prdftbat_cpu_srcs")
-    target_compile_options(${target}_fftx PRIVATE -fPIC ${CORE_COMPILE_OPTIONS})
-    target_link_libraries(${target} PRIVATE ${target}_fftx)
-    target_compile_definitions(${target} PUBLIC VMECPP_USE_FFTX)
+  if(VMECPP_USE_POCKETFFT)
+    target_compile_definitions(${target} PUBLIC VMECPP_USE_POCKETFFT)
+  endif()
+  if(VMECPP_USE_LAPACK AND LAPACK_FOUND)
+    target_compile_definitions(${target} PUBLIC VMECPP_USE_LAPACK)
+    if(TARGET LAPACK::LAPACK)
+      target_link_libraries(${target} PRIVATE LAPACK::LAPACK)
+    else()
+      target_link_libraries(${target} PRIVATE ${LAPACK_LIBRARIES})
+    endif()
   endif()
 
   if(OpenMP_CXX_FOUND)
@@ -270,22 +287,6 @@ function(vmecpp_add_core target)
   target_compile_definitions(${target} PRIVATE EIGEN_DONT_PARALLELIZE)
 endfunction()
 
-# FFTX (SPIRAL-generated batched IPRDFT/PRDFT) for the toroidal FFT hot path.
-# The codelets are vendored under src/vmecpp/cpp/third_party/fftx_codelets/;
-# see that directory's README.md for what they cover and how to regenerate.
-# Pass -DVMECPP_USE_FFTX=OFF to fall back to the partial-DFT path.
-option(VMECPP_USE_FFTX "Use FFTX/SPIRAL kernels for toroidal transforms" ON)
-if(VMECPP_USE_FFTX)
-  set(_fftx_dir "${PROJECT_SOURCE_DIR}/src/vmecpp/cpp/third_party/fftx_codelets")
-  file(GLOB _fftx_iprdft_srcs CONFIGURE_DEPENDS
-       "${_fftx_dir}/lib_fftx_iprdftbat_cpu_srcs/*.cpp")
-  file(GLOB _fftx_prdft_srcs  CONFIGURE_DEPENDS
-       "${_fftx_dir}/lib_fftx_prdftbat_cpu_srcs/*.cpp")
-  list(LENGTH _fftx_iprdft_srcs _n_iprdft)
-  list(LENGTH _fftx_prdft_srcs  _n_prdft)
-  message(STATUS "FFTX vendored codelets: ${_n_iprdft} iprdft + ${_n_prdft} prdft sources")
-endif()
-
 vmecpp_add_core(vmecpp_core)
 
 set(VMECPP_HWCAPS_DISPATCH_DEFAULT OFF)
@@ -294,7 +295,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
   set(VMECPP_HWCAPS_DISPATCH_DEFAULT ON)
 endif()
 option(VMECPP_HWCAPS_DISPATCH
-       "Also build x86-64-v3 core variant selected at load time via glibc-hwcaps"
+       "Also build x86-64-v3/v4 core variants selected at load time via glibc-hwcaps"
        ${VMECPP_HWCAPS_DISPATCH_DEFAULT})
 if(VMECPP_HWCAPS_DISPATCH)
   if(NOT VMECPP_HWCAPS_DISPATCH_DEFAULT)
@@ -303,6 +304,13 @@ if(VMECPP_HWCAPS_DISPATCH)
   endif()
   vmecpp_add_core(vmecpp_core_v3 HWCAPS_SUBDIR x86-64-v3
                   COMPILE_OPTIONS -march=x86-64-v3)
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-march=x86-64-v4"
+                          VMECPP_COMPILER_SUPPORTS_X86_64_V4)
+  if(VMECPP_COMPILER_SUPPORTS_X86_64_V4)
+    vmecpp_add_core(vmecpp_core_v4 HWCAPS_SUBDIR x86-64-v4
+                    COMPILE_OPTIONS -march=x86-64-v4)
+  endif()
 endif()
 
 
@@ -341,6 +349,10 @@ install(TARGETS vmecpp_core LIBRARY DESTINATION vmecpp/cpp/.)
 if(VMECPP_HWCAPS_DISPATCH)
   install(TARGETS vmecpp_core_v3
           LIBRARY DESTINATION vmecpp/cpp/glibc-hwcaps/x86-64-v3/.)
+  if(TARGET vmecpp_core_v4)
+    install(TARGETS vmecpp_core_v4
+            LIBRARY DESTINATION vmecpp/cpp/glibc-hwcaps/x86-64-v4/.)
+  endif()
 endif()
 install(TARGETS indata2json DESTINATION vmecpp/cpp/third_party/indata2json/)
 
@@ -358,6 +370,9 @@ if(VMECPP_ENABLE_ENZYME)
   set(VMECPP_ENZYME_CORE_TARGETS vmecpp_core)
   if(VMECPP_HWCAPS_DISPATCH)
     list(APPEND VMECPP_ENZYME_CORE_TARGETS vmecpp_core_v3)
+    if(TARGET vmecpp_core_v4)
+      list(APPEND VMECPP_ENZYME_CORE_TARGETS vmecpp_core_v4)
+    endif()
   endif()
   # The Enzyme pass is an LLVM-version-specific plugin. icx/icpx (IntelLLVM)
   # cannot load a plugin built against a different upstream LLVM. Enzyme's output

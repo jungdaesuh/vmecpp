@@ -7,6 +7,10 @@
 
 #include <Eigen/Dense>
 
+#include <algorithm>
+#include <cstring>
+#include <utility>
+
 namespace vmecpp {
 
 // Real-space MHD force-density assembly (armn/azmn/brmn/bzmn and, in 3D,
@@ -24,208 +28,328 @@ namespace vmecpp {
 // length nZnT, reused across surfaces.
 inline void ComputeMHDForceDensity(
     // full-grid geometry, indexed (jF - nsMinF1) * nZnT + kl
-    const double* r1_e, const double* r1_o, const double* ru_e,
-    const double* ru_o, const double* zu_e, const double* zu_o,
-    const double* z1_o, const double* rv_e, const double* rv_o,
-    const double* zv_e, const double* zv_o,
+    const double* __restrict__ r1_e, const double* __restrict__ r1_o,
+    const double* __restrict__ ru_e, const double* __restrict__ ru_o,
+    const double* __restrict__ zu_e, const double* __restrict__ zu_o,
+    const double* __restrict__ z1_o, const double* __restrict__ rv_e,
+    const double* __restrict__ rv_o, const double* __restrict__ zv_e,
+    const double* __restrict__ zv_o,
     // half-grid quantities, indexed (jH - nsMinH) * nZnT + kl
-    const double* r12, const double* ru12, const double* zu12, const double* rs,
-    const double* zs, const double* tau, const double* totalPressure,
-    const double* gsqrt, const double* bsupu, const double* bsupv,
+    const double* __restrict__ r12, const double* __restrict__ ru12,
+    const double* __restrict__ zu12, const double* __restrict__ rs,
+    const double* __restrict__ zs, const double* __restrict__ tau,
+    const double* __restrict__ totalPressure,
+    const double* __restrict__ gsqrt, const double* __restrict__ bsupu,
+    const double* __restrict__ bsupv,
     // profiles
-    const double* sqrtSF, const double* sqrtSH,
+    const double* __restrict__ sqrtSF, const double* __restrict__ sqrtSH,
     // inside-handover scratch (length nZnT)
-    double* P_i, double* rup_i, double* zup_i, double* rsp_i, double* zsp_i,
-    double* taup_i, double* gbubu_i, double* gbubv_i, double* gbvbv_i,
+    double* __restrict__ P_i, double* __restrict__ rup_i,
+    double* __restrict__ zup_i, double* __restrict__ rsp_i,
+    double* __restrict__ zsp_i, double* __restrict__ taup_i,
+    double* __restrict__ gbubu_i, double* __restrict__ gbubv_i,
+    double* __restrict__ gbvbv_i,
     // outside + average scratch (length nZnT)
-    double* P_o, double* rup_o, double* zup_o, double* rsp_o, double* zsp_o,
-    double* taup_o, double* gbubu_o, double* gbubv_o, double* gbvbv_o,
-    double* P_avg, double* P_wavg, double* gbubu_avg, double* gbubu_wavg,
-    double* gbvbv_avg, double* gbvbv_wavg, double* gbubv_avg,
-    double* gbubv_wavg,
+    double* __restrict__ P_o, double* __restrict__ rup_o,
+    double* __restrict__ zup_o, double* __restrict__ rsp_o,
+    double* __restrict__ zsp_o, double* __restrict__ taup_o,
+    double* __restrict__ gbubu_o, double* __restrict__ gbubv_o,
+    double* __restrict__ gbvbv_o, double* __restrict__ P_avg,
+    double* __restrict__ P_wavg, double* __restrict__ gbubu_avg,
+    double* __restrict__ gbubu_wavg, double* __restrict__ gbvbv_avg,
+    double* __restrict__ gbvbv_wavg, double* __restrict__ gbubv_avg,
+    double* __restrict__ gbubv_wavg,
     // sizes / flags
     double deltaS, int nZnT, int nsMinF, int nsMinF1, int nsMinH, int nsMaxH,
     int jMaxRZ, bool lthreed,
     // outputs, indexed (jF - nsMinF) * nZnT + kl
-    double* armn_e, double* armn_o, double* azmn_e, double* azmn_o,
-    double* brmn_e, double* brmn_o, double* bzmn_e, double* bzmn_o,
-    double* crmn_e, double* crmn_o, double* czmn_e, double* czmn_o) {
-  using V = Eigen::VectorXd;
-  using Map = Eigen::Map<V>;
-  using CMap = Eigen::Map<const V>;
+    double* __restrict__ armn_e, double* __restrict__ armn_o,
+    double* __restrict__ azmn_e, double* __restrict__ azmn_o,
+    double* __restrict__ brmn_e, double* __restrict__ brmn_o,
+    double* __restrict__ bzmn_e, double* __restrict__ bzmn_o,
+    double* __restrict__ crmn_e, double* __restrict__ crmn_o,
+    double* __restrict__ czmn_e, double* __restrict__ czmn_o) {
+  (void)P_avg;
+  (void)P_wavg;
+  (void)gbubu_avg;
+  (void)gbubu_wavg;
+  (void)gbvbv_avg;
+  (void)gbvbv_wavg;
+  (void)gbubv_avg;
+  (void)gbubv_wavg;
 
-  Map vP_i(P_i, nZnT), vrup_i(rup_i, nZnT), vzup_i(zup_i, nZnT);
-  Map vrsp_i(rsp_i, nZnT), vzsp_i(zsp_i, nZnT), vtaup_i(taup_i, nZnT);
-  Map vgbubu_i(gbubu_i, nZnT), vgbubv_i(gbubv_i, nZnT), vgbvbv_i(gbvbv_i, nZnT);
-  Map vP_o(P_o, nZnT), vrup_o(rup_o, nZnT), vzup_o(zup_o, nZnT);
-  Map vrsp_o(rsp_o, nZnT), vzsp_o(zsp_o, nZnT), vtaup_o(taup_o, nZnT);
-  Map vgbubu_o(gbubu_o, nZnT), vgbubv_o(gbubv_o, nZnT), vgbvbv_o(gbvbv_o, nZnT);
-  Map vP_avg(P_avg, nZnT), vP_wavg(P_wavg, nZnT);
-  Map vgbubu_avg(gbubu_avg, nZnT), vgbubu_wavg(gbubu_wavg, nZnT);
-  Map vgbvbv_avg(gbvbv_avg, nZnT), vgbvbv_wavg(gbvbv_wavg, nZnT);
-  Map vgbubv_avg(gbubv_avg, nZnT), vgbubv_wavg(gbubv_wavg, nZnT);
+  double* pP_i = P_i;
+  double* prup_i = rup_i;
+  double* pzup_i = zup_i;
+  double* prsp_i = rsp_i;
+  double* pzsp_i = zsp_i;
+  double* ptaup_i = taup_i;
+  double* pgbubu_i = gbubu_i;
+  double* pgbubv_i = gbubv_i;
+  double* pgbvbv_i = gbvbv_i;
+  double* pP_o = P_o;
+  double* prup_o = rup_o;
+  double* pzup_o = zup_o;
+  double* prsp_o = rsp_o;
+  double* pzsp_o = zsp_o;
+  double* ptaup_o = taup_o;
+  double* pgbubu_o = gbubu_o;
+  double* pgbubv_o = gbubv_o;
+  double* pgbvbv_o = gbvbv_o;
 
   double sqrtSHi = 1.0;
   if (nsMinF > 0) {
     const int j0 = nsMinH;
     for (int kl = 0; kl < nZnT; ++kl) {
       const int iHalf = (j0 - nsMinH) * nZnT + kl;
-      P_i[kl] = r12[iHalf] * totalPressure[iHalf];
-      rup_i[kl] = ru12[iHalf] * P_i[kl];
-      zup_i[kl] = zu12[iHalf] * P_i[kl];
-      rsp_i[kl] = rs[iHalf] * P_i[kl];
-      zsp_i[kl] = zs[iHalf] * P_i[kl];
-      taup_i[kl] = tau[iHalf] * totalPressure[iHalf];
-      gbubu_i[kl] = gsqrt[iHalf] * bsupu[iHalf] * bsupu[iHalf];
-      gbubv_i[kl] = gsqrt[iHalf] * bsupu[iHalf] * bsupv[iHalf];
-      gbvbv_i[kl] = gsqrt[iHalf] * bsupv[iHalf] * bsupv[iHalf];
+      const double p = r12[iHalf] * totalPressure[iHalf];
+      pP_i[kl] = p;
+      prup_i[kl] = ru12[iHalf] * p;
+      pzup_i[kl] = zu12[iHalf] * p;
+      prsp_i[kl] = rs[iHalf] * p;
+      pzsp_i[kl] = zs[iHalf] * p;
+      ptaup_i[kl] = tau[iHalf] * totalPressure[iHalf];
+      pgbubu_i[kl] = gsqrt[iHalf] * bsupu[iHalf] * bsupu[iHalf];
+      pgbubv_i[kl] = gsqrt[iHalf] * bsupu[iHalf] * bsupv[iHalf];
+      pgbvbv_i[kl] = gsqrt[iHalf] * bsupv[iHalf] * bsupv[iHalf];
     }
     sqrtSHi = sqrtSH[j0 - nsMinH];
   } else {
-    vP_i.setZero();
-    vrup_i.setZero();
-    vzup_i.setZero();
-    vrsp_i.setZero();
-    vzsp_i.setZero();
-    vtaup_i.setZero();
-    vgbubu_i.setZero();
-    vgbubv_i.setZero();
-    vgbvbv_i.setZero();
+    std::memset(pP_i, 0, sizeof(double) * nZnT);
+    std::memset(prup_i, 0, sizeof(double) * nZnT);
+    std::memset(pzup_i, 0, sizeof(double) * nZnT);
+    std::memset(prsp_i, 0, sizeof(double) * nZnT);
+    std::memset(pzsp_i, 0, sizeof(double) * nZnT);
+    std::memset(ptaup_i, 0, sizeof(double) * nZnT);
+    std::memset(pgbubu_i, 0, sizeof(double) * nZnT);
+    std::memset(pgbubv_i, 0, sizeof(double) * nZnT);
+    std::memset(pgbvbv_i, 0, sizeof(double) * nZnT);
   }
+  std::memset(pP_o, 0, sizeof(double) * nZnT);
+  std::memset(prup_o, 0, sizeof(double) * nZnT);
+  std::memset(pzup_o, 0, sizeof(double) * nZnT);
+  std::memset(prsp_o, 0, sizeof(double) * nZnT);
+  std::memset(pzsp_o, 0, sizeof(double) * nZnT);
+  std::memset(ptaup_o, 0, sizeof(double) * nZnT);
+  std::memset(pgbubu_o, 0, sizeof(double) * nZnT);
+  std::memset(pgbubv_o, 0, sizeof(double) * nZnT);
+  std::memset(pgbvbv_o, 0, sizeof(double) * nZnT);
 
-  vP_o.setZero();
-  vrup_o.setZero();
-  vzup_o.setZero();
-  vrsp_o.setZero();
-  vzsp_o.setZero();
-  vtaup_o.setZero();
-  vgbubu_o.setZero();
-  vgbubv_o.setZero();
-  vgbvbv_o.setZero();
-
-  for (int jF = nsMinF; jF < jMaxRZ; ++jF) {
+  // Three small tile-local loops per surface keep the live register set tiny
+  // so GCC emits AVX-512 zmm code with no stack spills. The 256-point tile
+  // keeps the 18 scratch arrays (36 KiB) hot in the 48 KiB L1d.
+  auto force_surface = [&]<bool kHasOuter, bool kThreeD>(int jF) {
+    static constexpr int kTile = 256;
     const double sFull = sqrtSF[jF - nsMinF1] * sqrtSF[jF - nsMinF1];
     double sqrtSHo = 1.0;
-    if (jF < nsMaxH) {
+    const int out_base = kHasOuter ? (jF - nsMinH) * nZnT : 0;
+    if constexpr (kHasOuter) {
       sqrtSHo = sqrtSH[jF - nsMinH];
-    }
-
-    if (jF < nsMaxH) {
-      const int iHalf_base = (jF - nsMinH) * nZnT;
-      for (int kl = 0; kl < nZnT; ++kl) {
-        const int iHalf = iHalf_base + kl;
-        P_o[kl] = r12[iHalf] * totalPressure[iHalf];
-        rup_o[kl] = ru12[iHalf] * P_o[kl];
-        zup_o[kl] = zu12[iHalf] * P_o[kl];
-        rsp_o[kl] = rs[iHalf] * P_o[kl];
-        zsp_o[kl] = zs[iHalf] * P_o[kl];
-        taup_o[kl] = tau[iHalf] * totalPressure[iHalf];
-      }
-      for (int kl = 0; kl < nZnT; ++kl) {
-        const int iHalf = iHalf_base + kl;
-        gbubu_o[kl] = gsqrt[iHalf] * bsupu[iHalf] * bsupu[iHalf];
-        gbubv_o[kl] = gsqrt[iHalf] * bsupu[iHalf] * bsupv[iHalf];
-        gbvbv_o[kl] = gsqrt[iHalf] * bsupv[iHalf] * bsupv[iHalf];
-      }
-    } else {
-      vP_o.setZero();
-      vrup_o.setZero();
-      vzup_o.setZero();
-      vrsp_o.setZero();
-      vzsp_o.setZero();
-      vtaup_o.setZero();
-      vgbubu_o.setZero();
-      vgbubv_o.setZero();
-      vgbvbv_o.setZero();
     }
 
     const int g_off = (jF - nsMinF1) * nZnT;
     const int f_off = (jF - nsMinF) * nZnT;
-    const CMap r1e(r1_e + g_off, nZnT), r1o(r1_o + g_off, nZnT);
-    const CMap rue(ru_e + g_off, nZnT), ruo(ru_o + g_off, nZnT);
-    const CMap zue(zu_e + g_off, nZnT), zuo(zu_o + g_off, nZnT);
-    const CMap z1o(z1_o + g_off, nZnT);
-
     const double invDS = 1.0 / deltaS;
     const double invSHo = 1.0 / sqrtSHo;
     const double invSHi = 1.0 / sqrtSHi;
-    vP_avg = 0.5 * (vP_o + vP_i);
-    vP_wavg = 0.5 * (vP_o * invSHo + vP_i * invSHi);
-    vgbubu_avg = 0.5 * (vgbubu_o + vgbubu_i);
-    vgbubu_wavg = 0.5 * (vgbubu_o * sqrtSHo + vgbubu_i * sqrtSHi);
-    vgbvbv_avg = 0.5 * (vgbvbv_o + vgbvbv_i);
-    vgbvbv_wavg = 0.5 * (vgbvbv_o * sqrtSHo + vgbvbv_i * sqrtSHi);
+    const double hpo = 0.5 * invSHo;
+    const double hpi = 0.5 * invSHi;
+    const double hso = 0.5 * sqrtSHo;
+    const double hsi = 0.5 * sqrtSHi;
 
-    Map(armn_e + f_off, nZnT) =
-        (vzup_o - vzup_i) * invDS + 0.5 * (vtaup_o + vtaup_i) -
-        vgbvbv_avg.cwiseProduct(r1e) - vgbvbv_wavg.cwiseProduct(r1o);
-    Map(armn_o + f_off, nZnT) =
-        (vzup_o * sqrtSHo - vzup_i * sqrtSHi) * invDS -
-        0.5 * vP_wavg.cwiseProduct(zue) - 0.5 * vP_avg.cwiseProduct(zuo) +
-        0.5 * (vtaup_o * sqrtSHo + vtaup_i * sqrtSHi) -
-        vgbvbv_wavg.cwiseProduct(r1e) - vgbvbv_avg.cwiseProduct(r1o) * sFull;
+    const double* __restrict__ r1e = r1_e + g_off;
+    const double* __restrict__ r1o = r1_o + g_off;
+    const double* __restrict__ rue = ru_e + g_off;
+    const double* __restrict__ ruo = ru_o + g_off;
+    const double* __restrict__ zue = zu_e + g_off;
+    const double* __restrict__ zuo = zu_o + g_off;
+    const double* __restrict__ z1o = z1_o + g_off;
+    const double* __restrict__ rve = kThreeD ? (rv_e + g_off) : nullptr;
+    const double* __restrict__ rvo = kThreeD ? (rv_o + g_off) : nullptr;
+    const double* __restrict__ zve = kThreeD ? (zv_e + g_off) : nullptr;
+    const double* __restrict__ zvo = kThreeD ? (zv_o + g_off) : nullptr;
 
-    Map(azmn_e + f_off, nZnT) = -(vrup_o - vrup_i) * invDS;
-    Map(azmn_o + f_off, nZnT) = -(vrup_o * sqrtSHo - vrup_i * sqrtSHi) * invDS +
-                                0.5 * vP_wavg.cwiseProduct(rue) +
-                                0.5 * vP_avg.cwiseProduct(ruo);
+    const double* __restrict__ si_P = pP_i;
+    const double* __restrict__ si_rup = prup_i;
+    const double* __restrict__ si_zup = pzup_i;
+    const double* __restrict__ si_rsp = prsp_i;
+    const double* __restrict__ si_zsp = pzsp_i;
+    const double* __restrict__ si_taup = ptaup_i;
+    const double* __restrict__ si_gbubu = pgbubu_i;
+    const double* __restrict__ si_gbubv = pgbubv_i;
+    const double* __restrict__ si_gbvbv = pgbvbv_i;
 
-    Map(brmn_e + f_off, nZnT) =
-        0.5 * (vzsp_o + vzsp_i) + 0.5 * vP_wavg.cwiseProduct(z1o) -
-        vgbubu_avg.cwiseProduct(rue) - vgbubu_wavg.cwiseProduct(ruo);
-    Map(brmn_o + f_off, nZnT) = 0.5 * (vzsp_o * sqrtSHo + vzsp_i * sqrtSHi) +
-                                0.5 * vP_avg.cwiseProduct(z1o) -
-                                vgbubu_wavg.cwiseProduct(rue) -
-                                vgbubu_avg.cwiseProduct(ruo) * sFull;
+    double* __restrict__ so_P = pP_o;
+    double* __restrict__ so_rup = prup_o;
+    double* __restrict__ so_zup = pzup_o;
+    double* __restrict__ so_rsp = prsp_o;
+    double* __restrict__ so_zsp = pzsp_o;
+    double* __restrict__ so_taup = ptaup_o;
+    double* __restrict__ so_gbubu = pgbubu_o;
+    double* __restrict__ so_gbubv = pgbubv_o;
+    double* __restrict__ so_gbvbv = pgbvbv_o;
 
-    Map(bzmn_e + f_off, nZnT) =
-        -0.5 * (vrsp_o + vrsp_i) - 0.5 * vP_wavg.cwiseProduct(r1o) -
-        vgbubu_avg.cwiseProduct(zue) - vgbubu_wavg.cwiseProduct(zuo);
-    Map(bzmn_o + f_off, nZnT) = -0.5 * (vrsp_o * sqrtSHo + vrsp_i * sqrtSHi) -
-                                0.5 * vP_avg.cwiseProduct(r1o) -
-                                vgbubu_wavg.cwiseProduct(zue) -
-                                vgbubu_avg.cwiseProduct(zuo) * sFull;
+    double* __restrict__ armn_e_p = armn_e + f_off;
+    double* __restrict__ armn_o_p = armn_o + f_off;
+    double* __restrict__ azmn_e_p = azmn_e + f_off;
+    double* __restrict__ azmn_o_p = azmn_o + f_off;
+    double* __restrict__ brmn_e_p = brmn_e + f_off;
+    double* __restrict__ brmn_o_p = brmn_o + f_off;
+    double* __restrict__ bzmn_e_p = bzmn_e + f_off;
+    double* __restrict__ bzmn_o_p = bzmn_o + f_off;
+    double* __restrict__ crmn_e_p = kThreeD ? (crmn_e + f_off) : nullptr;
+    double* __restrict__ crmn_o_p = kThreeD ? (crmn_o + f_off) : nullptr;
+    double* __restrict__ czmn_e_p = kThreeD ? (czmn_e + f_off) : nullptr;
+    double* __restrict__ czmn_o_p = kThreeD ? (czmn_o + f_off) : nullptr;
 
-    if (lthreed) {
-      vgbubv_avg = 0.5 * (vgbubv_o + vgbubv_i);
-      vgbubv_wavg = 0.5 * (vgbubv_o * sqrtSHo + vgbubv_i * sqrtSHi);
-      const CMap rve(rv_e + g_off, nZnT), rvo(rv_o + g_off, nZnT);
-      const CMap zve(zv_e + g_off, nZnT), zvo(zv_o + g_off, nZnT);
+    for (int kl0 = 0; kl0 < nZnT; kl0 += kTile) {
+      const int kl1 = std::min(kl0 + kTile, nZnT);
 
-      Map(brmn_e + f_off, nZnT) -=
-          vgbubv_avg.cwiseProduct(rve) + vgbubv_wavg.cwiseProduct(rvo);
-      Map(brmn_o + f_off, nZnT) -=
-          vgbubv_wavg.cwiseProduct(rve) + vgbubv_avg.cwiseProduct(rvo) * sFull;
-      Map(bzmn_e + f_off, nZnT) -=
-          vgbubv_avg.cwiseProduct(zve) + vgbubv_wavg.cwiseProduct(zvo);
-      Map(bzmn_o + f_off, nZnT) -=
-          vgbubv_wavg.cwiseProduct(zve) + vgbubv_avg.cwiseProduct(zvo) * sFull;
+      // Loop 1: outside half-grid quantities (or their zero extension).
+      if constexpr (kHasOuter) {
+        for (int kl = kl0; kl < kl1; ++kl) {
+          const int iHalf = out_base + kl;
+          const double p = r12[iHalf] * totalPressure[iHalf];
+          so_P[kl] = p;
+          so_rup[kl] = ru12[iHalf] * p;
+          so_zup[kl] = zu12[iHalf] * p;
+          so_rsp[kl] = rs[iHalf] * p;
+          so_zsp[kl] = zs[iHalf] * p;
+          so_taup[kl] = tau[iHalf] * totalPressure[iHalf];
+          so_gbubu[kl] = gsqrt[iHalf] * bsupu[iHalf] * bsupu[iHalf];
+          so_gbubv[kl] = gsqrt[iHalf] * bsupu[iHalf] * bsupv[iHalf];
+          so_gbvbv[kl] = gsqrt[iHalf] * bsupv[iHalf] * bsupv[iHalf];
+        }
+      } else {
+        for (int kl = kl0; kl < kl1; ++kl) {
+          so_P[kl] = 0.0;
+          so_rup[kl] = 0.0;
+          so_zup[kl] = 0.0;
+          so_rsp[kl] = 0.0;
+          so_zsp[kl] = 0.0;
+          so_taup[kl] = 0.0;
+          so_gbubu[kl] = 0.0;
+          so_gbubv[kl] = 0.0;
+          so_gbvbv[kl] = 0.0;
+        }
+      }
 
-      Map(crmn_e + f_off, nZnT) =
-          vgbubv_avg.cwiseProduct(rue) + vgbubv_wavg.cwiseProduct(ruo) +
-          vgbvbv_avg.cwiseProduct(rve) + vgbvbv_wavg.cwiseProduct(rvo);
-      Map(crmn_o + f_off, nZnT) =
-          vgbubv_wavg.cwiseProduct(rue) + vgbubv_avg.cwiseProduct(ruo) * sFull +
-          vgbvbv_wavg.cwiseProduct(rve) + vgbvbv_avg.cwiseProduct(rvo) * sFull;
+      // Loop 2: poloidal force components.
+      for (int kl = kl0; kl < kl1; ++kl) {
+        const double Po = so_P[kl];
+        const double Pi = si_P[kl];
+        const double zupo = so_zup[kl];
+        const double zupi = si_zup[kl];
+        const double rupo = so_rup[kl];
+        const double rupi = si_rup[kl];
+        const double taupo = so_taup[kl];
+        const double taupi = si_taup[kl];
+        const double gbvbvo = so_gbvbv[kl];
+        const double gbvbvi = si_gbvbv[kl];
 
-      Map(czmn_e + f_off, nZnT) =
-          vgbubv_avg.cwiseProduct(zue) + vgbubv_wavg.cwiseProduct(zuo) +
-          vgbvbv_avg.cwiseProduct(zve) + vgbvbv_wavg.cwiseProduct(zvo);
-      Map(czmn_o + f_off, nZnT) =
-          vgbubv_wavg.cwiseProduct(zue) + vgbubv_avg.cwiseProduct(zuo) * sFull +
-          vgbvbv_wavg.cwiseProduct(zve) + vgbvbv_avg.cwiseProduct(zvo) * sFull;
+        const double P_avg = 0.5 * (Po + Pi);
+        const double P_wavg = Po * hpo + Pi * hpi;
+        const double gbvbv_avg = 0.5 * (gbvbvo + gbvbvi);
+        const double gbvbv_wavg = gbvbvo * hso + gbvbvi * hsi;
+
+        armn_e_p[kl] = (zupo - zupi) * invDS + 0.5 * (taupo + taupi) -
+                       gbvbv_avg * r1e[kl] - gbvbv_wavg * r1o[kl];
+        armn_o_p[kl] = (zupo * sqrtSHo - zupi * sqrtSHi) * invDS -
+                       0.5 * P_wavg * zue[kl] - 0.5 * P_avg * zuo[kl] +
+                       0.5 * (taupo * sqrtSHo + taupi * sqrtSHi) -
+                       gbvbv_wavg * r1e[kl] - gbvbv_avg * r1o[kl] * sFull;
+        azmn_e_p[kl] = -(rupo - rupi) * invDS;
+        azmn_o_p[kl] = -(rupo * sqrtSHo - rupi * sqrtSHi) * invDS +
+                       0.5 * P_wavg * rue[kl] + 0.5 * P_avg * ruo[kl];
+      }
+
+      // Loop 3: covariant-field force components (and the 3D extras).
+      for (int kl = kl0; kl < kl1; ++kl) {
+        const double Po = so_P[kl];
+        const double Pi = si_P[kl];
+        const double rspo = so_rsp[kl];
+        const double rspi = si_rsp[kl];
+        const double zspo = so_zsp[kl];
+        const double zspi = si_zsp[kl];
+        const double gbubuo = so_gbubu[kl];
+        const double gbubui = si_gbubu[kl];
+        const double gbvbvo = so_gbvbv[kl];
+        const double gbvbvi = si_gbvbv[kl];
+
+        const double P_avg = 0.5 * (Po + Pi);
+        const double P_wavg = Po * hpo + Pi * hpi;
+        const double gbubu_avg = 0.5 * (gbubuo + gbubui);
+        const double gbubu_wavg = gbubuo * hso + gbubui * hsi;
+        const double gbvbv_avg = 0.5 * (gbvbvo + gbvbvi);
+        const double gbvbv_wavg = gbvbvo * hso + gbvbvi * hsi;
+
+        double br_e = 0.5 * (zspo + zspi) + 0.5 * P_wavg * z1o[kl] -
+                      gbubu_avg * rue[kl] - gbubu_wavg * ruo[kl];
+        double br_o = 0.5 * (zspo * sqrtSHo + zspi * sqrtSHi) +
+                      0.5 * P_avg * z1o[kl] - gbubu_wavg * rue[kl] -
+                      gbubu_avg * ruo[kl] * sFull;
+        double bz_e = -0.5 * (rspo + rspi) - 0.5 * P_wavg * r1o[kl] -
+                      gbubu_avg * zue[kl] - gbubu_wavg * zuo[kl];
+        double bz_o = -0.5 * (rspo * sqrtSHo + rspi * sqrtSHi) -
+                      0.5 * P_avg * r1o[kl] - gbubu_wavg * zue[kl] -
+                      gbubu_avg * zuo[kl] * sFull;
+
+        if constexpr (kThreeD) {
+          const double gbubvo = so_gbubv[kl];
+          const double gbubvi = si_gbubv[kl];
+          const double gbubv_avg = 0.5 * (gbubvo + gbubvi);
+          const double gbubv_wavg = gbubvo * hso + gbubvi * hsi;
+          const double rve_v = rve[kl];
+          const double rvo_v = rvo[kl];
+          const double zve_v = zve[kl];
+          const double zvo_v = zvo[kl];
+          br_e -= gbubv_avg * rve_v + gbubv_wavg * rvo_v;
+          br_o -= gbubv_wavg * rve_v + gbubv_avg * rvo_v * sFull;
+          bz_e -= gbubv_avg * zve_v + gbubv_wavg * zvo_v;
+          bz_o -= gbubv_wavg * zve_v + gbubv_avg * zvo_v * sFull;
+          crmn_e_p[kl] = gbubv_avg * rue[kl] + gbubv_wavg * ruo[kl] +
+                         gbvbv_avg * rve_v + gbvbv_wavg * rvo_v;
+          crmn_o_p[kl] = gbubv_wavg * rue[kl] + gbubv_avg * ruo[kl] * sFull +
+                         gbvbv_wavg * rve_v + gbvbv_avg * rvo_v * sFull;
+          czmn_e_p[kl] = gbubv_avg * zue[kl] + gbubv_wavg * zuo[kl] +
+                         gbvbv_avg * zve_v + gbvbv_wavg * zvo_v;
+          czmn_o_p[kl] = gbubv_wavg * zue[kl] + gbubv_avg * zuo[kl] * sFull +
+                         gbvbv_wavg * zve_v + gbvbv_avg * zvo_v * sFull;
+        }
+        brmn_e_p[kl] = br_e;
+        brmn_o_p[kl] = br_o;
+        bzmn_e_p[kl] = bz_e;
+        bzmn_o_p[kl] = bz_o;
+      }
     }
 
-    vP_i = vP_o;
-    vrup_i = vrup_o;
-    vzup_i = vzup_o;
-    vrsp_i = vrsp_o;
-    vzsp_i = vzsp_o;
-    vtaup_i = vtaup_o;
-    vgbubu_i = vgbubu_o;
-    vgbubv_i = vgbubv_o;
-    vgbvbv_i = vgbvbv_o;
+    std::swap(pP_i, pP_o);
+    std::swap(prup_i, prup_o);
+    std::swap(pzup_i, pzup_o);
+    std::swap(prsp_i, prsp_o);
+    std::swap(pzsp_i, pzsp_o);
+    std::swap(ptaup_i, ptaup_o);
+    std::swap(pgbubu_i, pgbubu_o);
+    std::swap(pgbubv_i, pgbubv_o);
+    std::swap(pgbvbv_i, pgbvbv_o);
     sqrtSHi = sqrtSHo;
+  };
+
+  for (int jF = nsMinF; jF < jMaxRZ; ++jF) {
+    const bool has_outer = (jF < nsMaxH);
+    if (has_outer) {
+      if (lthreed) {
+        force_surface.template operator()<true, true>(jF);
+      } else {
+        force_surface.template operator()<true, false>(jF);
+      }
+    } else {
+      if (lthreed) {
+        force_surface.template operator()<false, true>(jF);
+      } else {
+        force_surface.template operator()<false, false>(jF);
+      }
+    }
   }
 }
 

@@ -6,6 +6,7 @@
 #define VMECPP_VMEC_IDEAL_MHD_MODEL_IDEAL_MHD_MODEL_H_
 
 #include <Eigen/Dense>
+#include <array>
 #include <climits>
 #include <memory>
 #include <span>
@@ -26,10 +27,8 @@
 #include "vmecpp/vmec/fourier_geometry/fourier_geometry.h"
 #include "vmecpp/vmec/handover_storage/handover_storage.h"
 #include "vmecpp/vmec/ideal_mhd_model/dft_toroidal.h"
-#include "vmecpp/vmec/ideal_mhd_model/local_force_composition.h"
-#ifdef VMECPP_USE_FFTX
 #include "vmecpp/vmec/ideal_mhd_model/fft_toroidal.h"
-#endif
+#include "vmecpp/vmec/ideal_mhd_model/local_force_composition.h"
 #include "vmecpp/vmec/radial_partitioning/radial_partitioning.h"
 #include "vmecpp/vmec/radial_profiles/radial_profiles.h"
 #include "vmecpp/vmec/thread_local_storage/thread_local_storage.h"
@@ -151,6 +150,11 @@ class IdealMhdModel {
   // Computes total pressure (kinetic plus magnetic) as well as the
   // kinetic/thermal and magnetic energy.
   void pressureAndEnergies();
+
+  // Fused B_contra -> B_cov -> magnetic pressure + energies. Replaces the
+  // three separate computeBContra/computeBCo/pressureAndEnergies calls while
+  // keeping the individual kernels available for autodiff and diagnostics.
+  void computeBFieldAndEnergies();
 
   // Computes the radial force balance (or better: residual imbalance)
   void radialForceBalance();
@@ -625,12 +629,45 @@ class IdealMhdModel {
   std::vector<double> exact_work_, exact_dwork_, exact_force_, exact_dforce_;
 #endif  // VMECPP_ENABLE_ENZYME
 
-#ifdef VMECPP_USE_FFTX
-  // Pre-computed FFTX kernels for the toroidal (zeta) Fourier transforms.
-  // Created once at construction and reused across iterations. Execution is
-  // thread-safe.
+  // Pre-computed PocketFFT plan for the toroidal (zeta) Fourier transforms.
+  // Created once at construction; exec is const and read-only/thread-safe.
   ToroidalFftPlans fft_plans_;
-#endif  // VMECPP_USE_FFTX
+
+  // Thread-private factored tridiagonal caches (each thread owns a disjoint
+  // mode slice [mnmin, mnmax) for R/Z and a disjoint n slice for m=0 lambda).
+  // The mode slice is split at the m=0/m>0 boundary because modes with m=0
+  // start at the axis (jMin = 0) while all others start at jMin = 1. Each
+  // segment stores compact [ns, Ms] factors with row stride exactly Ms, which
+  // is the stride the batched Thomas solver expects.
+  struct RzPrecondSegment {
+    int lo = 0;
+    int hi = 0;
+    int jmin = 0;
+    std::vector<double> cprime_r, denom_r, b_r;
+    std::vector<double> cprime_z, denom_z, b_z;
+  };
+  struct RzPrecondCache {
+    bool valid = false;
+    int ns = 0;
+    int jmax = 0;
+    int iter1 = -1;
+    int num_threads = 0;
+    std::array<RzPrecondSegment, 2> segs;
+  };
+  struct LambdaM0PrecondCache {
+    bool valid = false;
+    int ns = 0;
+    int num_threads = 0;
+    double floor = 0.0;
+    std::vector<double> cprime, denom, b;
+  };
+  RzPrecondCache rz_cache_;
+  LambdaM0PrecondCache lambda_m0_cache_;
+
+  void invalidatePreconditionerCaches() {
+    rz_cache_.valid = false;
+    lambda_m0_cache_.valid = false;
+  }
 
   int signOfJacobian;
 
