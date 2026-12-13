@@ -28,7 +28,7 @@ fftx_codelets/
     └── ... (mirror, with vmecpp's `nscale[n]` fold baked in via SPIRAL spec)
 ```
 
-The forward (PRDFT, r2c) kernels have a per-bin diagonal scaling fold of
+The stock forward (PRDFT, r2c) kernels have a per-bin diagonal scaling fold of
 `nscale[n] = 1 (n=0), sqrt(2) (n>=1)` baked into them at codegen time.  This
 is the multiplier that vmecpp's spectral basis applies after the analysis
 transform, so folding it into the FFT kernel saves the explicit post-multiply
@@ -42,7 +42,7 @@ pass; see `fft_toroidal.cc` accumulate loops for context.  The inverse
 `{init, run, destroy}` function pointers for a given `(fftlen, nbatch,
 read_stride=APar=0, write_stride=APar=0)` shape.
 
-The shapes covered are vmecpp's default `nZeta = 2*ntor + 4` rule for
+The stock shapes covered are vmecpp's default `nZeta = 2*ntor + 4` rule for
 **even** `ntor` in `[6, 18]`, crossed with **even** `mpol` in `[6, 18]`
 (this is a binary-size compromise; tweak the table to extend):
 
@@ -51,7 +51,7 @@ The shapes covered are vmecpp's default `nZeta = 2*ntor + 4` rule for
 | 6, 8, 10, 12, 14, 16, 18 | 6, 8, 10, 12, 14, 16, 18                              |
 | `nZeta` ∈ {16, 20, 24, 28, 32, 36, 40} | `nbatch` ∈ {72, 96, 120, 144, 168, 192, 216} |
 
-Total: 7 × 7 = 49 forward + 49 inverse codelets, ~2.3 MB of source.
+The stock grid covers 49 forward and 49 inverse codelets (about 2.3 MB).
 
 When a configuration falls outside this table, `ToroidalFftPlans` reports
 that no kernel was found and `IdealMhdModel` runs the partial-DFT path
@@ -153,3 +153,76 @@ FFTX and SPIRAL are BSD-licensed
 <https://github.com/spiral-software/spiral-software/blob/master/LICENSE>).
 The vendored kernels in this directory inherit that BSD license.  See the
 copyright headers on the individual files.
+
+## Raw 36-point mixed-stride kernels
+
+The tuple tables include the shapes below for
+`nbatch in {4, 8, 12, 16, 20, 24, 36, 48, 60, 72}`:
+
+| Direction | Tuple | Input layout | Output layout |
+|-----------|-------|--------------|---------------|
+| IPRDFT | `(36, nbatch, 1, 0)` | complex `[n * nbatch + b]` | real `[b * 36 + k]` |
+| PRDFT | `(36, nbatch, 0, 1)` | real `[b * 36 + k]` | complex `[n * nbatch + b]` |
+
+Here `AVec=1` and `APar=0`. Complex values are interleaved real and imaginary
+scalars, with `0 <= n <= 18`. For example, the imaginary scalar of bin `n`
+in batch `b` is at `2 * (n * nbatch + b) + 1`.
+
+Both directions are **unscaled raw DFTs**. The mixed-stride PRDFT has no
+`nscale` fold. Its convention is
+`C[n,b] = sum_k x[b,k] * exp(-2*pi*i*n*k/36)`.
+The inverse reconstructs the Hermitian spectrum and uses the positive
+exponential, without dividing by 36. Their round trip multiplies real input
+by 36. IPRDFT ignores imaginary inputs at DC and Nyquist. PRDFT writes
+zero to both. Input and output buffers must be disjoint.
+The existing `(N, B, 0, 0)` codelets retain their original scaling and layouts.
+
+The symmetric transform uses these plans when the stock grid is supported
+and all three mixed kernels exist. At 36 zeta points this covers `mpol`
+values 6, 8, 10 and 12. For each parity, `M = mpol / 2` modes occupy
+`12 * M` signals on a full surface. A fixed outer surface needs only the
+`4 * M` lambda signals for analysis. The real signals form a column-major
+matrix for the theta products. The asymmetric transform is unchanged.
+
+These additional kernels are deterministic derivatives of the vendored
+SPIRAL **8.5.3** 36-point codelets.
+`codegen/generate_mixed_stride.py` checks the SHA-256 identities of both
+source codelets before deriving the new files. It retains their FFT
+arithmetic, replaces the packed-complex address expressions, parameterizes
+the batch bound, and replaces the forward output diagonal by the identity.
+There is no intermediate gather, scatter, or transpose buffer. One C++
+template body per direction supplies the ten batch-size entry points.
+Workspaces are local to each run. Initialization uses a C++ local static
+initializer to publish the shared twiddle tables once. Call the tuple's
+`initfp` before `runfp`. Runs may then execute concurrently on disjoint buffers.
+
+To regenerate these additions without installing SPIRAL, use Python 3.10+
+and clang-format 20.1.0.
+
+```bash
+python3 codegen/generate_mixed_stride.py --clang-format /path/to/clang-format
+```
+
+The script also updates declarations, size queries, tuple registrations, and
+metadata. It is idempotent and preserves the stock codelets. Regenerating the
+stock codelets with a different SPIRAL release requires reviewing the source
+pins and adapting this derivation to the new generated syntax.
+
+The standalone check exercises all 20 new direction/shape combinations
+against the long-double direct DFT definition. It covers each individual
+real input coordinate, each packed real/imaginary coordinate (including DC
+and Nyquist), deterministic random data, zero and constant inputs, bounds,
+input preservation, repeated initialization, concurrent calls, and size queries.
+Run the check from this directory and put the executable outside the checkout.
+
+```bash
+c++ -std=c++17 -O2 -pthread -I. -Iinclude \
+  -Ilib_fftx_iprdftbat_cpu_srcs -Ilib_fftx_prdftbat_cpu_srcs \
+  lib_fftx_iprdftbat_cpu_srcs/*.cpp lib_fftx_prdftbat_cpu_srcs/*.cpp \
+  codegen/test_mixed_stride.cpp -o /path/to/artifacts/test_mixed_stride
+/path/to/artifacts/test_mixed_stride
+```
+
+This check establishes the raw transform and layout contracts for these
+shapes; solver-level parity and performance require separate integration
+checks.

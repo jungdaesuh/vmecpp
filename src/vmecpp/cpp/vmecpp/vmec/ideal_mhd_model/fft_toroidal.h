@@ -84,6 +84,20 @@ class ToroidalFftPlans {
   FftxRunFn fftx_full_r2c_run = nullptr;
   FftxLifecycleFn fftx_full_r2c_destroy = nullptr;
 
+  // Mixed-stride kernels operate on one parity at a time. Keep the
+  // original full-surface plans available when any required shape is absent.
+  struct MixedKernel {
+    FftxRunFn run = nullptr;
+    FftxLifecycleFn destroy = nullptr;
+  };
+  MixedKernel mixed_c2r;
+  MixedKernel mixed_r2c;
+  MixedKernel lambda_r2c;
+
+  bool mixed_kernels_available() const {
+    return mixed_c2r.run && mixed_r2c.run && lambda_r2c.run;
+  }
+
   // True iff vendored FFTX codelets exist for this (nZeta, 12*mpol) shape.
   // Both forward and inverse must be present; partial coverage falls back to
   // the partial-DFT path so the whole solver stays on one consistent backend.

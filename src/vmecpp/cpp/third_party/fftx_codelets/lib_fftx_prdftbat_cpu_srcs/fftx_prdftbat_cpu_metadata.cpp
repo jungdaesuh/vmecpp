@@ -649,7 +649,62 @@ static char fftx_prdftbat_MetaData[] =
        \"ReadStride\": \"APar\",\
        \"WriteStride\": \"APar\",\
        \"TransformType\": \"PRDFTBAT\"\
-    }    ]\
+    }\
+"
+    // BEGIN generated mixed-stride registrations
+    R"mixed(,
+    { "Dimensions": [36], "BatchSize": 4,
+      "Direction": "Forward", "Names": {
+        "Destroy": "destroy_fftx_prdftbat_36_bat_4_APar_AVec_CPU", "Exec": "fftx_prdftbat_36_bat_4_APar_AVec_CPU", "Init": "init_fftx_prdftbat_36_bat_4_APar_AVec_CPU" },
+      "Platform": "CPU", "Precision": "Double",
+      "ReadStride": "APar", "WriteStride": "AVec", "TransformType": "PRDFTBAT" },
+    { "Dimensions": [36], "BatchSize": 8,
+      "Direction": "Forward", "Names": {
+        "Destroy": "destroy_fftx_prdftbat_36_bat_8_APar_AVec_CPU", "Exec": "fftx_prdftbat_36_bat_8_APar_AVec_CPU", "Init": "init_fftx_prdftbat_36_bat_8_APar_AVec_CPU" },
+      "Platform": "CPU", "Precision": "Double",
+      "ReadStride": "APar", "WriteStride": "AVec", "TransformType": "PRDFTBAT" },
+    { "Dimensions": [36], "BatchSize": 12,
+      "Direction": "Forward", "Names": {
+        "Destroy": "destroy_fftx_prdftbat_36_bat_12_APar_AVec_CPU", "Exec": "fftx_prdftbat_36_bat_12_APar_AVec_CPU", "Init": "init_fftx_prdftbat_36_bat_12_APar_AVec_CPU" },
+      "Platform": "CPU", "Precision": "Double",
+      "ReadStride": "APar", "WriteStride": "AVec", "TransformType": "PRDFTBAT" },
+    { "Dimensions": [36], "BatchSize": 16,
+      "Direction": "Forward", "Names": {
+        "Destroy": "destroy_fftx_prdftbat_36_bat_16_APar_AVec_CPU", "Exec": "fftx_prdftbat_36_bat_16_APar_AVec_CPU", "Init": "init_fftx_prdftbat_36_bat_16_APar_AVec_CPU" },
+      "Platform": "CPU", "Precision": "Double",
+      "ReadStride": "APar", "WriteStride": "AVec", "TransformType": "PRDFTBAT" },
+    { "Dimensions": [36], "BatchSize": 20,
+      "Direction": "Forward", "Names": {
+        "Destroy": "destroy_fftx_prdftbat_36_bat_20_APar_AVec_CPU", "Exec": "fftx_prdftbat_36_bat_20_APar_AVec_CPU", "Init": "init_fftx_prdftbat_36_bat_20_APar_AVec_CPU" },
+      "Platform": "CPU", "Precision": "Double",
+      "ReadStride": "APar", "WriteStride": "AVec", "TransformType": "PRDFTBAT" },
+    { "Dimensions": [36], "BatchSize": 24,
+      "Direction": "Forward", "Names": {
+        "Destroy": "destroy_fftx_prdftbat_36_bat_24_APar_AVec_CPU", "Exec": "fftx_prdftbat_36_bat_24_APar_AVec_CPU", "Init": "init_fftx_prdftbat_36_bat_24_APar_AVec_CPU" },
+      "Platform": "CPU", "Precision": "Double",
+      "ReadStride": "APar", "WriteStride": "AVec", "TransformType": "PRDFTBAT" },
+    { "Dimensions": [36], "BatchSize": 36,
+      "Direction": "Forward", "Names": {
+        "Destroy": "destroy_fftx_prdftbat_36_bat_36_APar_AVec_CPU", "Exec": "fftx_prdftbat_36_bat_36_APar_AVec_CPU", "Init": "init_fftx_prdftbat_36_bat_36_APar_AVec_CPU" },
+      "Platform": "CPU", "Precision": "Double",
+      "ReadStride": "APar", "WriteStride": "AVec", "TransformType": "PRDFTBAT" },
+    { "Dimensions": [36], "BatchSize": 48,
+      "Direction": "Forward", "Names": {
+        "Destroy": "destroy_fftx_prdftbat_36_bat_48_APar_AVec_CPU", "Exec": "fftx_prdftbat_36_bat_48_APar_AVec_CPU", "Init": "init_fftx_prdftbat_36_bat_48_APar_AVec_CPU" },
+      "Platform": "CPU", "Precision": "Double",
+      "ReadStride": "APar", "WriteStride": "AVec", "TransformType": "PRDFTBAT" },
+    { "Dimensions": [36], "BatchSize": 60,
+      "Direction": "Forward", "Names": {
+        "Destroy": "destroy_fftx_prdftbat_36_bat_60_APar_AVec_CPU", "Exec": "fftx_prdftbat_36_bat_60_APar_AVec_CPU", "Init": "init_fftx_prdftbat_36_bat_60_APar_AVec_CPU" },
+      "Platform": "CPU", "Precision": "Double",
+      "ReadStride": "APar", "WriteStride": "AVec", "TransformType": "PRDFTBAT" },
+    { "Dimensions": [36], "BatchSize": 72,
+      "Direction": "Forward", "Names": {
+        "Destroy": "destroy_fftx_prdftbat_36_bat_72_APar_AVec_CPU", "Exec": "fftx_prdftbat_36_bat_72_APar_AVec_CPU", "Init": "init_fftx_prdftbat_36_bat_72_APar_AVec_CPU" },
+      "Platform": "CPU", "Precision": "Double",
+      "ReadStride": "APar", "WriteStride": "AVec", "TransformType": "PRDFTBAT" })mixed"
+    // END generated mixed-stride registrations
+    "    ]\
 }\
 !!END_METADATA!!";
 

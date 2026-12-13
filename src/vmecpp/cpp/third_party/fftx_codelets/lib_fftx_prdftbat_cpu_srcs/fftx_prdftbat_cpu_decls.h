@@ -573,6 +573,40 @@ extern void fftx_prdftbat_40_bat_216_APar_APar_CPU(double *output,
                                                    double *input);
 }
 
+// BEGIN generated mixed-stride registrations
+extern "C" {
+void init_fftx_prdftbat_36_bat_4_APar_AVec_CPU();
+void destroy_fftx_prdftbat_36_bat_4_APar_AVec_CPU();
+void fftx_prdftbat_36_bat_4_APar_AVec_CPU(double *output, double *input);
+void init_fftx_prdftbat_36_bat_8_APar_AVec_CPU();
+void destroy_fftx_prdftbat_36_bat_8_APar_AVec_CPU();
+void fftx_prdftbat_36_bat_8_APar_AVec_CPU(double *output, double *input);
+void init_fftx_prdftbat_36_bat_12_APar_AVec_CPU();
+void destroy_fftx_prdftbat_36_bat_12_APar_AVec_CPU();
+void fftx_prdftbat_36_bat_12_APar_AVec_CPU(double *output, double *input);
+void init_fftx_prdftbat_36_bat_16_APar_AVec_CPU();
+void destroy_fftx_prdftbat_36_bat_16_APar_AVec_CPU();
+void fftx_prdftbat_36_bat_16_APar_AVec_CPU(double *output, double *input);
+void init_fftx_prdftbat_36_bat_20_APar_AVec_CPU();
+void destroy_fftx_prdftbat_36_bat_20_APar_AVec_CPU();
+void fftx_prdftbat_36_bat_20_APar_AVec_CPU(double *output, double *input);
+void init_fftx_prdftbat_36_bat_24_APar_AVec_CPU();
+void destroy_fftx_prdftbat_36_bat_24_APar_AVec_CPU();
+void fftx_prdftbat_36_bat_24_APar_AVec_CPU(double *output, double *input);
+void init_fftx_prdftbat_36_bat_36_APar_AVec_CPU();
+void destroy_fftx_prdftbat_36_bat_36_APar_AVec_CPU();
+void fftx_prdftbat_36_bat_36_APar_AVec_CPU(double *output, double *input);
+void init_fftx_prdftbat_36_bat_48_APar_AVec_CPU();
+void destroy_fftx_prdftbat_36_bat_48_APar_AVec_CPU();
+void fftx_prdftbat_36_bat_48_APar_AVec_CPU(double *output, double *input);
+void init_fftx_prdftbat_36_bat_60_APar_AVec_CPU();
+void destroy_fftx_prdftbat_36_bat_60_APar_AVec_CPU();
+void fftx_prdftbat_36_bat_60_APar_AVec_CPU(double *output, double *input);
+void init_fftx_prdftbat_36_bat_72_APar_AVec_CPU();
+void destroy_fftx_prdftbat_36_bat_72_APar_AVec_CPU();
+void fftx_prdftbat_36_bat_72_APar_AVec_CPU(double *output, double *input);
+}
+// END generated mixed-stride registrations
 static transformTuple_t fftx_prdftbat_CPU_Tuples[] = {
     {init_fftx_prdftbat_16_bat_72_APar_APar_CPU,
      destroy_fftx_prdftbat_16_bat_72_APar_APar_CPU,
@@ -721,24 +755,105 @@ static transformTuple_t fftx_prdftbat_CPU_Tuples[] = {
     {init_fftx_prdftbat_40_bat_216_APar_APar_CPU,
      destroy_fftx_prdftbat_40_bat_216_APar_APar_CPU,
      fftx_prdftbat_40_bat_216_APar_APar_CPU},
+    // BEGIN generated mixed-stride registrations
+    {init_fftx_prdftbat_36_bat_4_APar_AVec_CPU,
+     destroy_fftx_prdftbat_36_bat_4_APar_AVec_CPU,
+     fftx_prdftbat_36_bat_4_APar_AVec_CPU},
+    {init_fftx_prdftbat_36_bat_8_APar_AVec_CPU,
+     destroy_fftx_prdftbat_36_bat_8_APar_AVec_CPU,
+     fftx_prdftbat_36_bat_8_APar_AVec_CPU},
+    {init_fftx_prdftbat_36_bat_12_APar_AVec_CPU,
+     destroy_fftx_prdftbat_36_bat_12_APar_AVec_CPU,
+     fftx_prdftbat_36_bat_12_APar_AVec_CPU},
+    {init_fftx_prdftbat_36_bat_16_APar_AVec_CPU,
+     destroy_fftx_prdftbat_36_bat_16_APar_AVec_CPU,
+     fftx_prdftbat_36_bat_16_APar_AVec_CPU},
+    {init_fftx_prdftbat_36_bat_20_APar_AVec_CPU,
+     destroy_fftx_prdftbat_36_bat_20_APar_AVec_CPU,
+     fftx_prdftbat_36_bat_20_APar_AVec_CPU},
+    {init_fftx_prdftbat_36_bat_24_APar_AVec_CPU,
+     destroy_fftx_prdftbat_36_bat_24_APar_AVec_CPU,
+     fftx_prdftbat_36_bat_24_APar_AVec_CPU},
+    {init_fftx_prdftbat_36_bat_36_APar_AVec_CPU,
+     destroy_fftx_prdftbat_36_bat_36_APar_AVec_CPU,
+     fftx_prdftbat_36_bat_36_APar_AVec_CPU},
+    {init_fftx_prdftbat_36_bat_48_APar_AVec_CPU,
+     destroy_fftx_prdftbat_36_bat_48_APar_AVec_CPU,
+     fftx_prdftbat_36_bat_48_APar_AVec_CPU},
+    {init_fftx_prdftbat_36_bat_60_APar_AVec_CPU,
+     destroy_fftx_prdftbat_36_bat_60_APar_AVec_CPU,
+     fftx_prdftbat_36_bat_60_APar_AVec_CPU},
+    {init_fftx_prdftbat_36_bat_72_APar_AVec_CPU,
+     destroy_fftx_prdftbat_36_bat_72_APar_AVec_CPU,
+     fftx_prdftbat_36_bat_72_APar_AVec_CPU},
+    // END generated mixed-stride registrations
     {NULL, NULL, NULL}};
 
 //  Entries in AllSizes4 table:  { FFT length, #batches, read stride type, write
 //  stride type }
 
 static fftx::point_t<4> AllSizes4_CPU[] = {
-    {16, 72, 0, 0},  {16, 96, 0, 0},  {16, 120, 0, 0}, {16, 144, 0, 0},
-    {16, 168, 0, 0}, {16, 192, 0, 0}, {16, 216, 0, 0}, {20, 72, 0, 0},
-    {20, 96, 0, 0},  {20, 120, 0, 0}, {20, 144, 0, 0}, {20, 168, 0, 0},
-    {20, 192, 0, 0}, {20, 216, 0, 0}, {24, 72, 0, 0},  {24, 96, 0, 0},
-    {24, 120, 0, 0}, {24, 144, 0, 0}, {24, 168, 0, 0}, {24, 192, 0, 0},
-    {24, 216, 0, 0}, {28, 72, 0, 0},  {28, 96, 0, 0},  {28, 120, 0, 0},
-    {28, 144, 0, 0}, {28, 168, 0, 0}, {28, 192, 0, 0}, {28, 216, 0, 0},
-    {32, 72, 0, 0},  {32, 96, 0, 0},  {32, 120, 0, 0}, {32, 144, 0, 0},
-    {32, 168, 0, 0}, {32, 192, 0, 0}, {32, 216, 0, 0}, {36, 72, 0, 0},
-    {36, 96, 0, 0},  {36, 120, 0, 0}, {36, 144, 0, 0}, {36, 168, 0, 0},
-    {36, 192, 0, 0}, {36, 216, 0, 0}, {40, 72, 0, 0},  {40, 96, 0, 0},
-    {40, 120, 0, 0}, {40, 144, 0, 0}, {40, 168, 0, 0}, {40, 192, 0, 0},
-    {40, 216, 0, 0}, {0, 0, 0, 0}};
+    {16, 72, 0, 0},
+    {16, 96, 0, 0},
+    {16, 120, 0, 0},
+    {16, 144, 0, 0},
+    {16, 168, 0, 0},
+    {16, 192, 0, 0},
+    {16, 216, 0, 0},
+    {20, 72, 0, 0},
+    {20, 96, 0, 0},
+    {20, 120, 0, 0},
+    {20, 144, 0, 0},
+    {20, 168, 0, 0},
+    {20, 192, 0, 0},
+    {20, 216, 0, 0},
+    {24, 72, 0, 0},
+    {24, 96, 0, 0},
+    {24, 120, 0, 0},
+    {24, 144, 0, 0},
+    {24, 168, 0, 0},
+    {24, 192, 0, 0},
+    {24, 216, 0, 0},
+    {28, 72, 0, 0},
+    {28, 96, 0, 0},
+    {28, 120, 0, 0},
+    {28, 144, 0, 0},
+    {28, 168, 0, 0},
+    {28, 192, 0, 0},
+    {28, 216, 0, 0},
+    {32, 72, 0, 0},
+    {32, 96, 0, 0},
+    {32, 120, 0, 0},
+    {32, 144, 0, 0},
+    {32, 168, 0, 0},
+    {32, 192, 0, 0},
+    {32, 216, 0, 0},
+    {36, 72, 0, 0},
+    {36, 96, 0, 0},
+    {36, 120, 0, 0},
+    {36, 144, 0, 0},
+    {36, 168, 0, 0},
+    {36, 192, 0, 0},
+    {36, 216, 0, 0},
+    {40, 72, 0, 0},
+    {40, 96, 0, 0},
+    {40, 120, 0, 0},
+    {40, 144, 0, 0},
+    {40, 168, 0, 0},
+    {40, 192, 0, 0},
+    {40, 216, 0, 0},
+    // BEGIN generated mixed-stride registrations
+    {36, 4, 0, 1},
+    {36, 8, 0, 1},
+    {36, 12, 0, 1},
+    {36, 16, 0, 1},
+    {36, 20, 0, 1},
+    {36, 24, 0, 1},
+    {36, 36, 0, 1},
+    {36, 48, 0, 1},
+    {36, 60, 0, 1},
+    {36, 72, 0, 1},
+    // END generated mixed-stride registrations
+    {0, 0, 0, 0}};
 
 #endif
