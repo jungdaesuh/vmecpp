@@ -62,27 +62,24 @@ RadialProfiles MakeProfiles(const Sizes& s, const RadialPartitioning& rp,
 
 struct FftTestParams {
   int nfp, mpol, ntor, nzeta, ns;
+  bool lasym = false;
+  int partitions = 1;
 };
 
 class FourierToRealFftTest : public ::testing::TestWithParam<FftTestParams> {};
 
 TEST_P(FourierToRealFftTest, MatchesDft) {
   const auto& p = GetParam();
-  const Sizes s(/*lasym=*/false, p.nfp, p.mpol, p.ntor,
+  const Sizes s(p.lasym, p.nfp, p.mpol, p.ntor,
                 /*ntheta=*/0, p.nzeta);
 
   RadialPartitioning rp;
-  rp.adjustRadialPartitioning(/*num_threads=*/1, /*thread_id=*/0, p.ns,
+  rp.adjustRadialPartitioning(p.partitions, p.partitions - 1, p.ns,
                               /*lfreeb=*/false, /*printout=*/false);
 
   FourierBasisFastPoloidal fb(&s);
   ToroidalFftPlans plans(s.nZeta, s.nfp, s.mpol);
-  if (!plans.kernels_available()) {
-    GTEST_SKIP() << "No FFTX codelet vendored for nZeta=" << s.nZeta
-                 << ", 12*mpol=" << (12 * s.mpol) << "; add this shape to "
-                 << "third_party/fftx_codelets/codegen/dftbatch-sizes.txt"
-                 << " and regenerate to enable this test.";
-  }
+  ASSERT_TRUE(plans.kernels_available());
 
   // FourierGeometry with random spectral data.
   auto phys_x = std::make_unique<FourierGeometry>(&s, &rp, p.ns);
@@ -176,17 +173,19 @@ TEST_P(FourierToRealFftTest, MatchesDft) {
   check(zCon_d, zCon_f, "zCon");
 }
 
-// Test shapes are chosen from the codelet coverage table
-// (see third_party/fftx_codelets/README.md): even ntor in [6, 18] crossed
-// with even mpol in [6, 18], following nZeta = 2*ntor+4.  We pick four
-// representative points that span the grid.
+// Include the small-grid loop, the first matrix batch, a padded theta
+// stride, and a partition whose constraint arrays exclude the inner halo.
 INSTANTIATE_TEST_SUITE_P(
     PhysicsParams, FourierToRealFftTest,
-    ::testing::Values(FftTestParams{1, 6, 6, 16, 6},   // small (ntor=6,mpol=6)
-                      FftTestParams{5, 8, 8, 20, 10},  // medium stellarator
-                      FftTestParams{5, 12, 16, 36, 20},  // realistic W7-X-like
-                      FftTestParams{1, 18, 18, 40,
-                                    12}));  // large (ntor=18,mpol=18)
+    ::testing::Values(FftTestParams{1, 6, 6, 16, 6},
+                      FftTestParams{5, 8, 6, 16, 10},
+                      FftTestParams{5, 8, 8, 20, 10},
+                      FftTestParams{5, 10, 6, 16, 10},
+                      FftTestParams{5, 10, 10, 24, 10},
+                      FftTestParams{5, 10, 10, 36, 20, true},
+                      FftTestParams{5, 12, 12, 36, 20},
+                      FftTestParams{5, 12, 16, 36, 20, false, 2},
+                      FftTestParams{1, 18, 18, 40, 12}));
 
 // ============================================================================
 // ForcesToFourier tests
