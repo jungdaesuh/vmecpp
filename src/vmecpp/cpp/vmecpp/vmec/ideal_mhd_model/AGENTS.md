@@ -12,10 +12,10 @@ The forward/inverse spectral transforms dominate runtime; they run every iterati
 
 - **Inverse transform** (Fourier -> real-space geometry): `geometryFromFourier()` ->
   `dft_FourierToReal_3d_symm()`, dispatching to the FFT path
-  `FourierToReal3DSymmFastPoloidalFft()` (`fft_toroidal.*`, FFTX c2r) when FFT plans are
+  `FourierToReal3DSymmFastPoloidalFft()` (`fft_toroidal.*`, PocketFFT c2r) when FFT plans are
   available, else the DFT fallback `FourierToReal3DSymmFastPoloidal()` (`dft_toroidal.*`).
 - **Forward transform** (real-space forces -> Fourier): `forcesToFourier()` ->
-  `dft_ForcesToFourier_3d_symm()` -> `ForcesToFourier3DSymmFastPoloidalFft()` (FFTX r2c) or
+  `dft_ForcesToFourier_3d_symm()` -> `ForcesToFourier3DSymmFastPoloidalFft()` (PocketFFT r2c) or
   DFT fallback `ForcesToFourier3DSymmFastPoloidal()`.
 - **Constraint-force de-aliasing**: `deAliasConstraintForce()` (`ideal_mhd_model.cc`) --
   bandpass-filters the spectral-condensation constraint force to suppress aliasing of high

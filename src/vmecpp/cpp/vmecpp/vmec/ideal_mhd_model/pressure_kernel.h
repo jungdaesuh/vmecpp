@@ -12,9 +12,10 @@ namespace vmecpp {
 // kinetic pressure profile and the energy volume integrals stay in the solver.
 // Shared, allocation-free over flat buffers (n = number of half-grid points),
 // between IdealMhdModel::pressureAndEnergies and the Enzyme autodiff path.
-inline void ComputeMagneticPressure(const double* bsupu, const double* bsubu,
-                                    const double* bsupv, const double* bsubv,
-                                    int n, double* total_pressure) {
+inline void ComputeMagneticPressure(
+    const double* __restrict__ bsupu, const double* __restrict__ bsubu,
+    const double* __restrict__ bsupv, const double* __restrict__ bsubv, int n,
+    double* __restrict__ total_pressure) {
   for (int i = 0; i < n; ++i) {
     total_pressure[i] = 0.5 * (bsupu[i] * bsubu[i] + bsupv[i] * bsubv[i]);
   }

@@ -47,6 +47,17 @@ class SingularIntegrals {
 
   void update(const Eigen::VectorXd& bDotN, bool fullUpdate);
 
+  // Same update, but allows the fused NESTOR path to skip populating the
+  // legacy grpmn_sin / grpmn_cos buffers entirely.
+  void update(const Eigen::VectorXd& bDotN, bool fullUpdate,
+              bool populate_grpmn);
+
+  // Accumulate the singular part of one owned poloidal row directly into the
+  // Laplace solver's [mnpd x nZeta] row, using pre-factored gamma and 1D bases.
+  void accumulateGrpmnForLpRow(int klRel_start, int count, int l, int k_start,
+                               Eigen::MatrixXd& target_sin,
+                               Eigen::MatrixXd& target_cos, double scale);
+
   int numSC;
   int numCS;
   int nzLen;  // non-zero length
@@ -113,10 +124,48 @@ class SingularIntegrals {
 
   void computeCoefficients();
 
-  void performUpdate(const Eigen::VectorXd& bDotN, bool fullUpdate);
+  void performUpdate(const Eigen::VectorXd& bDotN, bool fullUpdate,
+                     bool populate_grpmn);
 
   int nf;
   int mf;
+
+  // [K = mf + nf + 1] orders, [(nf+1)*(mf+1)] (n, m) rows.
+  int num_orders_;
+  Eigen::MatrixXd gamma_scaled_;
+
+  // Owned poloidal rows and unscaled 1D bases.
+  int l_min_ = 0;
+  int l_max_ = -1;
+  int num_l_owned_ = 0;
+  Eigen::MatrixXd sinmu_owned_;
+  Eigen::MatrixXd cosmu_owned_;
+  Eigen::MatrixXd cosnv_mat_;
+  Eigen::MatrixXd sinnv_mat_;
+
+  // Scratch for the bvec GEMM chain and for the tiled grpmn accumulation.
+  Eigen::MatrixXd wm_p_;
+  Eigen::MatrixXd wm_m_;
+  Eigen::MatrixXd tc_p_;
+  Eigen::MatrixXd ts_p_;
+  Eigen::MatrixXd tc_m_;
+  Eigen::MatrixXd ts_m_;
+  Eigen::MatrixXd sc_p_;
+  Eigen::MatrixXd cs_p_;
+  Eigen::MatrixXd sc_m_;
+  Eigen::MatrixXd cs_m_;
+  Eigen::MatrixXd cc_p_;
+  Eigen::MatrixXd ss_p_;
+  Eigen::MatrixXd cc_m_;
+  Eigen::MatrixXd ss_m_;
+  Eigen::MatrixXd tmp_tc_;
+  int kGrpmnTile_ = 64;
+  Eigen::MatrixXd s_block_p_;
+  Eigen::MatrixXd s_block_m_;
+  Eigen::MatrixXd g_block_p_;
+  Eigen::MatrixXd g_block_m_;
+  Eigen::MatrixXd grpmn_scratch_sin_;
+  Eigen::MatrixXd grpmn_scratch_cos_;
 
   ChebyshevMomentWorkspace moment_workspace_;
 };

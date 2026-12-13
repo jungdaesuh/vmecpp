@@ -4,9 +4,15 @@
 // SPDX-License-Identifier: MIT
 #include "vmecpp/free_boundary/nestor/nestor.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif  // _OPENMP
 
 #include "gtest/gtest.h"
 #include "vmecpp/common/fourier_basis_fast_toroidal/fourier_basis_fast_toroidal.h"
@@ -322,5 +328,225 @@ INSTANTIATE_TEST_SUITE_P(
                       TwoRingGrid{false, 2, 4, 32, 44, 3.0e-5},
                       TwoRingGrid{false, 2, 4, 31, 44, 3.0e-5},
                       TwoRingGrid{true, 2, 4, 32, 44, 3.0e-5}));
+
+// Regression test: ~LaplaceSolver must not dereference its TangentialPartitioning
+// reference during teardown (even if the caller frees TangentialPartitioning
+// first), and rebuilding a team with a new thread count must leave no stale
+// registrations.
+TEST(TestNestor, DestructorSafeAfterTangentialPartitioningDestroyed) {
+  Sizes s(/*lasym=*/false, /*nfp=*/2, /*mpol=*/4, /*ntor=*/2,
+          /*ntheta=*/16, /*nzeta=*/16);
+  const int nf = s.ntor;
+  const int mf = s.mpol + 1;
+  const int mnpd = (2 * nf + 1) * (mf + 1);
+  std::vector<double> matrixShare(mnpd * mnpd, 0.0);
+  std::vector<double> bvecShare(mnpd, 0.0);
+  std::vector<double> bSqVacShare(s.nZnT, 0.0);
+  std::vector<double> vacuum_b_r(s.nZnT, 0.0), vacuum_b_phi(s.nZnT, 0.0),
+      vacuum_b_z(s.nZnT, 0.0);
+  std::vector<double> reduce_slots(std::max(mnpd, 6), 0.0);
+  Eigen::PartialPivLU<Eigen::MatrixXd> lu_decomposition;
+  const MagneticFieldFunction zero_field =
+      [](const Eigen::VectorXd& r, const Eigen::VectorXd& /*phi*/,
+         const Eigen::VectorXd& /*z*/, Eigen::VectorXd& m_b_r,
+         Eigen::VectorXd& m_b_phi, Eigen::VectorXd& m_b_z) {
+        m_b_r.setZero(r.size());
+        m_b_phi.setZero(r.size());
+        m_b_z.setZero(r.size());
+        return absl::OkStatus();
+      };
+
+  std::unique_ptr<Nestor> nestor;
+  auto tp = std::make_unique<TangentialPartitioning>(s.nZnT, 1, 0);
+  nestor = std::make_unique<Nestor>(&s, tp.get(), &zero_field, matrixShare,
+                                    bvecShare, bSqVacShare, &lu_decomposition,
+                                    vacuum_b_r, vacuum_b_phi, vacuum_b_z,
+                                    reduce_slots);
+  tp.reset();
+  nestor.reset();
+}
+
+// Verify that the fused NESTOR path (VmecCheckpoint::NONE) and the legacy
+// staged path (VmecCheckpoint::VAC1_SOLVER, using the compact reduce_slots
+// allocation that triggers lazy matrix-reduction allocation in BuildMatrix)
+// produce identical assembled matrices before LU and identical vacuum outputs
+// across multiple OpenMP threads for both symmetric and lasym grids.
+class FusedVsLegacyParityTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(FusedVsLegacyParityTest, MatchesMatrixAndSolutionMultiThread) {
+  const bool lasym = GetParam();
+  const int nfp = 2;
+  const int mpol = 4;
+  const int ntor = 2;
+  const int ntheta = 16;
+  const int nzeta = 16;
+  Sizes s(lasym, nfp, mpol, ntor, ntheta, nzeta);
+  FourierBasisFastToroidal fb(&s);
+
+  const double R0 = 1.0;
+  const double a = 0.3;
+  std::vector<double> rmnc(s.mnmax, 0.0);
+  std::vector<double> zmns(s.mnmax, 0.0);
+  rmnc[0] = R0;
+  rmnc[2 * s.ntor + 1] = a;
+  zmns[2 * s.ntor + 1] = a;
+  std::vector<double> rCC(s.mnsize), rSS(s.mnsize), zSC(s.mnsize),
+      zCS(s.mnsize);
+  fb.cos_to_cc_ss(rmnc, rCC, rSS, s.ntor, s.mpol);
+  fb.sin_to_sc_cs(zmns, zSC, zCS, s.ntor, s.mpol);
+  const int asym_size = lasym ? s.mnsize : 0;
+  std::vector<double> rSC(asym_size, 0.0), rCS(asym_size, 0.0),
+      zCC(asym_size, 0.0), zSS(asym_size, 0.0);
+  if (lasym) {
+    // Non-trivial up-down asymmetry so all four matrix quadrants are exercised.
+    std::vector<double> rmns(s.mnmax, 0.0);
+    std::vector<double> zmnc(s.mnmax, 0.0);
+    rmns[2 * s.ntor + 1] = 0.02;
+    zmnc[2 * s.ntor + 1] = -0.015;
+    fb.sin_to_sc_cs(rmns, rSC, rCS, s.ntor, s.mpol);
+    fb.cos_to_cc_ss(zmnc, zCC, zSS, s.ntor, s.mpol);
+  }
+
+  const auto ring_field = [](double r, double z, double& m_b_r, double& m_b_z) {
+    m_b_r = 0.0;
+    m_b_z = 0.0;
+    AddRingField(0.94, 1.0e4, r, z, m_b_r, m_b_z);
+    AddRingField(1.06, -1.0e4, r, z, m_b_r, m_b_z);
+  };
+  const MagneticFieldFunction magnetic_field =
+      [&](const Eigen::VectorXd& r, const Eigen::VectorXd& /*phi*/,
+          const Eigen::VectorXd& z, Eigen::VectorXd& m_b_r,
+          Eigen::VectorXd& m_b_phi, Eigen::VectorXd& m_b_z) {
+        for (Eigen::Index i = 0; i < r.size(); ++i) {
+          ring_field(r[i], z[i], m_b_r[i], m_b_z[i]);
+          m_b_phi[i] = 0.0;
+        }
+        return absl::OkStatus();
+      };
+
+  const int nf = s.ntor;
+  const int mf = s.mpol + 1;
+  const int mnpd_dim = (2 * nf + 1) * (mf + 1) * (lasym ? 2 : 1);
+  const int num_threads = 4;
+
+  struct RunResult {
+    std::vector<double> matrix;
+    std::vector<double> bvec;
+    std::vector<double> bsq;
+    double bsubu = 0.0;
+    double bsubv = 0.0;
+  };
+
+  auto run_path = [&](VmecCheckpoint checkpoint) -> RunResult {
+    RunResult out;
+    out.matrix.assign(static_cast<std::size_t>(mnpd_dim) * mnpd_dim, 0.0);
+    out.bvec.assign(mnpd_dim, 0.0);
+    out.bsq.assign(s.nZnT, 0.0);
+    std::vector<double> vac_br(s.nZnT, 0.0), vac_bp(s.nZnT, 0.0),
+        vac_bz(s.nZnT, 0.0);
+    // Compact reduce_slots sized for the fused path only (forces lazy matrix
+    // reduction allocation in BuildMatrix on the legacy path).
+    const std::size_t compact_slots =
+        std::max<std::size_t>(static_cast<std::size_t>(num_threads) * mnpd_dim,
+                              static_cast<std::size_t>(2) * num_threads + 2);
+    std::vector<double> reduce_slots(compact_slots, 0.0);
+    Eigen::PartialPivLU<Eigen::MatrixXd> lu_decomposition;
+
+    std::vector<std::unique_ptr<TangentialPartitioning>> tps(num_threads);
+    std::vector<std::unique_ptr<Nestor>> nestors(num_threads);
+    for (int tid = 0; tid < num_threads; ++tid) {
+      tps[tid] = std::make_unique<TangentialPartitioning>(s.nZnT, num_threads,
+                                                          tid);
+      nestors[tid] = std::make_unique<Nestor>(
+          &s, tps[tid].get(), &magnetic_field, out.matrix, out.bvec, out.bsq,
+          &lu_decomposition, vac_br, vac_bp, vac_bz, reduce_slots);
+    }
+
+    std::vector<double> axis_r(s.nZeta, R0);
+    std::vector<double> axis_z(s.nZeta, 0.0);
+    const int kSignOfJacobian = -1;
+    std::vector<absl::Status> statuses(num_threads);
+#ifdef _OPENMP
+    const int prev_dynamic = omp_get_dynamic();
+    omp_set_dynamic(0);
+    int granted_threads = 0;
+#pragma omp parallel num_threads(num_threads)
+    {
+#pragma omp single
+      {
+        granted_threads = omp_get_num_threads();
+      }
+      const int tid = omp_get_thread_num();
+      auto st = nestors[tid]->update(
+          rCC, rSS, rSC, rCS, zSC, zCS, zCC, zSS, kSignOfJacobian, axis_r,
+          axis_z, &out.bsubu, &out.bsubv, /*netToroidalCurrent=*/0.0,
+          /*ivacskip=*/0, checkpoint, /*at_checkpoint_iteration=*/false);
+      statuses[tid] = st.status();
+    }
+    omp_set_dynamic(prev_dynamic);
+    EXPECT_EQ(granted_threads, num_threads);
+#else
+    // Single-threaded build fallback: run with 1 thread.
+    tps.resize(1);
+    nestors.clear();
+    tps[0] = std::make_unique<TangentialPartitioning>(s.nZnT, 1, 0);
+    nestors.push_back(std::make_unique<Nestor>(
+        &s, tps[0].get(), &magnetic_field, out.matrix, out.bvec, out.bsq,
+        &lu_decomposition, vac_br, vac_bp, vac_bz, reduce_slots));
+    auto st = nestors[0]->update(
+        rCC, rSS, rSC, rCS, zSC, zCS, zCC, zSS, kSignOfJacobian, axis_r,
+        axis_z, &out.bsubu, &out.bsubv, /*netToroidalCurrent=*/0.0,
+        /*ivacskip=*/0, checkpoint, /*at_checkpoint_iteration=*/false);
+    statuses[0] = st.status();
+    statuses.resize(1);
+#endif
+    for (const auto& st : statuses) {
+      EXPECT_TRUE(st.ok()) << st;
+    }
+    return out;
+  };
+
+  // VmecCheckpoint::NONE exercises fused path; VmecCheckpoint::VAC1_SOLVER with
+  // at_checkpoint_iteration=false runs the complete legacy staged path without
+  // returning early.
+  const RunResult fused = run_path(VmecCheckpoint::NONE);
+  const RunResult legacy = run_path(VmecCheckpoint::VAC1_SOLVER);
+
+  double mat_max_ref = 0.0;
+  double mat_max_diff = 0.0;
+  for (std::size_t i = 0; i < fused.matrix.size(); ++i) {
+    mat_max_ref = std::max(mat_max_ref, std::abs(legacy.matrix[i]));
+    mat_max_diff =
+        std::max(mat_max_diff, std::abs(fused.matrix[i] - legacy.matrix[i]));
+  }
+  ASSERT_GT(mat_max_ref, 0.0);
+  EXPECT_LT(mat_max_diff / mat_max_ref, 1.0e-12)
+      << "fused vs legacy matrixShare max rel diff (lasym=" << lasym << ")";
+
+  double bvec_max_ref = 0.0;
+  double bvec_max_diff = 0.0;
+  for (std::size_t i = 0; i < fused.bvec.size(); ++i) {
+    bvec_max_ref = std::max(bvec_max_ref, std::abs(legacy.bvec[i]));
+    bvec_max_diff =
+        std::max(bvec_max_diff, std::abs(fused.bvec[i] - legacy.bvec[i]));
+  }
+  ASSERT_GT(bvec_max_ref, 0.0);
+  EXPECT_LT(bvec_max_diff / bvec_max_ref, 1.0e-11)
+      << "fused vs legacy bvecShare max rel diff (lasym=" << lasym << ")";
+
+  double bsq_max_ref = 0.0;
+  double bsq_max_diff = 0.0;
+  for (std::size_t i = 0; i < fused.bsq.size(); ++i) {
+    bsq_max_ref = std::max(bsq_max_ref, std::abs(legacy.bsq[i]));
+    bsq_max_diff =
+        std::max(bsq_max_diff, std::abs(fused.bsq[i] - legacy.bsq[i]));
+  }
+  EXPECT_LT(bsq_max_diff / std::max(bsq_max_ref, 1.0e-30), 1.0e-11);
+  EXPECT_NEAR(fused.bsubu, legacy.bsubu, 1.0e-11);
+  EXPECT_NEAR(fused.bsubv, legacy.bsubv, 1.0e-11);
+}
+
+INSTANTIATE_TEST_SUITE_P(TestNestor, FusedVsLegacyParityTest,
+                         ::testing::Values(false, true));
 
 }  // namespace vmecpp

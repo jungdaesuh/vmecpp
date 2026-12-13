@@ -16,11 +16,12 @@ namespace vmecpp {
 // IdealMhdModel::computeBContra and the Enzyme autodiff path. Same indexing
 // conventions as jacobian_kernel.h. lue/luo/lve/lvo are the normalized lambda
 // arrays (lu already includes the + phi' term applied by the caller).
-inline void ComputeBsupContra(const double* lue, const double* luo,
-                              const double* lve, const double* lvo,
-                              const double* gsqrt, const double* sqrtSH,
-                              bool lthreed, int nZnT, int nsMinF1, int nsMinH,
-                              int nsMaxH, double* bsupu, double* bsupv) {
+inline void ComputeBsupContra(
+    const double* __restrict__ lue, const double* __restrict__ luo,
+    const double* __restrict__ lve, const double* __restrict__ lvo,
+    const double* __restrict__ gsqrt, const double* __restrict__ sqrtSH,
+    bool lthreed, int nZnT, int nsMinF1, int nsMinH, int nsMaxH,
+    double* __restrict__ bsupu, double* __restrict__ bsupv) {
   for (int jH = nsMinH; jH < nsMaxH; ++jH) {
     const double sH = sqrtSH[jH - nsMinH];
     for (int kl = 0; kl < nZnT; ++kl) {

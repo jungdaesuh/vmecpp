@@ -9,12 +9,12 @@
 // This calls IdealMhdModel::dft_FourierToReal_3d_symm() /
 // dft_ForcesToFourier_3d_symm() -- the same dispatcher the real solver calls
 // every iteration -- rather than the underlying FFT/DFT kernels directly.
-// That dispatcher internally picks the FFTX path when a precompiled codelet
-// exists for the resolution's (nZeta, 12*mpol) shape, and falls back to the
-// plain DFT otherwise (see kernels_available() in fft_toroidal.h). Measuring
-// through the dispatcher means a single named series here transparently
-// reflects whichever path is actually active for that size, instead of
-// requiring separate Dft/Fft series that must be read together.
+// That dispatcher internally picks the PocketFFT path when built with
+// VMECPP_USE_POCKETFFT and nZeta >= 16 (with ntor < nZeta/2 + 1), and falls
+// back to the plain DFT otherwise (see kernels_available() in fft_toroidal.h).
+// Measuring through the dispatcher means a single named series here
+// transparently reflects whichever path is actually active for that size,
+// instead of requiring separate Dft/Fft series that must be read together.
 
 #include <random>
 #include <span>
@@ -40,13 +40,12 @@ namespace {
 
 constexpr int kNs = 51;
 
-//   label       nfp mpol ntor  nZeta  batch  FFTX codelet?
-//   4x4           1   4   4      12     48    no  (small DFT baseline)
-//   cma_5x6       5   5   6      16     60    no  (real cma config, DFT)
-//   6x8           5   8   6      16     96    yes (real cma_6x8 config, FFT)
-//   w7x_12x12     5  12  12      28    144    yes (flagship W7-X, FFT)
-//   12x13         5  12  13      30    144    no  (large DFT; same batch as
-//                                                  w7x_12x12 but no codelet)
+//   label       nfp mpol ntor  nZeta  path (with VMECPP_USE_POCKETFFT)
+//   4x4           1   4   4      12   DFT  (nZeta < 16 baseline)
+//   cma_5x6       5   5   6      16   PocketFFT
+//   6x8           5   8   6      16   PocketFFT
+//   w7x_12x12     5  12  12      28   PocketFFT (flagship W7-X)
+//   12x13         5  12  13      30   PocketFFT
 struct ResParams {
   int nfp;
   int mpol;

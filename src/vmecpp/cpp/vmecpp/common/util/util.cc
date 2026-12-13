@@ -119,6 +119,18 @@ void TridiagonalSolveOpenMP(
     std::vector<std::vector<double>>& m_handover_cr,
     std::vector<double>& m_handover_az,
     std::vector<std::vector<double>>& m_handover_cz) {
+  // The previous-row spans must cover the largest RHS/handover layout seen by
+  // this thread. These are thread-local and reused across calls, so resize
+  // them on every call (a later call may have a larger nRHS than an earlier
+  // one) before entering the elimination/back-substitution loops below.
+  thread_local std::vector<std::span<double>> prev_cr;
+  thread_local std::vector<std::span<double>> prev_cz;
+  const std::size_t prev_size =
+      std::max({m_handover_cr.size(), m_handover_cz.size(), m_cr.size(),
+                m_cz.size()});
+  prev_cr.resize(prev_size);
+  prev_cz.resize(prev_size);
+
 #ifdef _OPENMP
 #pragma omp barrier
 #endif  // _OPENMP
@@ -191,8 +203,6 @@ void TridiagonalSolveOpenMP(
 
       double prev_m_ar;
       double prev_az;
-      std::vector<std::span<double>> prev_cr(m_handover_cr.size());
-      std::vector<std::span<double>> prev_cz(m_handover_cz.size());
       int prev_c_idx;
       if (j == nsMinF) {
         // j-1 is within rank myid-1
@@ -276,8 +286,6 @@ void TridiagonalSolveOpenMP(
       int idx_mn_p = (j + 1 - nsMinF) * mnmax + mn;  // +1
       int idx_mn_0 = (j - nsMinF) * mnmax + mn;      //  0
 
-      std::vector<std::span<double>> prev_cr(m_handover_cr.size());
-      std::vector<std::span<double>> prev_cz(m_handover_cz.size());
       int prev_c_idx;
       if (j == nsMaxF - 1) {
         // j+1 is within rank myid+1
@@ -324,6 +332,80 @@ void TridiagonalSolveOpenMP(
 #pragma omp barrier
 #endif  // _OPENMP
 }  // TriDiagonalSolveOpenMP
+
+void TridiagonalFactorizeBatch(const double* __restrict__ a,
+                               const double* __restrict__ d,
+                               const double* __restrict__ b, int M, int jMin,
+                               int jMax, double* __restrict__ c_prime,
+                               double* __restrict__ denom_out, int in_stride) {
+  const int stride = (in_stride > 0) ? in_stride : M;
+  for (int j = 0; j < jMin; ++j) {
+    const int row = j * M;
+    for (int k = 0; k < M; ++k) {
+      c_prime[row + k] = 0.0;
+      denom_out[row + k] = 1.0;
+    }
+  }
+  if (jMax <= jMin) return;
+  {
+    const int row = jMin * M;
+    const int in_row = jMin * stride;
+    for (int k = 0; k < M; ++k) {
+      const double denom = d[in_row + k];
+      denom_out[row + k] = denom;
+      c_prime[row + k] = (jMin < jMax - 1) ? a[in_row + k] / denom : 0.0;
+    }
+  }
+  for (int j = jMin + 1; j < jMax; ++j) {
+    const int row = j * M;
+    const int in_row = j * stride;
+    const int prev = (j - 1) * M;
+    for (int k = 0; k < M; ++k) {
+      const double denom = d[in_row + k] - c_prime[prev + k] * b[in_row + k];
+      denom_out[row + k] = denom;
+      c_prime[row + k] = (j < jMax - 1) ? a[in_row + k] / denom : 0.0;
+    }
+  }
+}
+
+void TridiagonalSolveFactoredBatch(const double* __restrict__ c_prime,
+                                   const double* __restrict__ denom,
+                                   const double* __restrict__ b, int M,
+                                   int jMin, int jMax, double* __restrict__ rhs,
+                                   int rhs_stride, int nRHS,
+                                   int rhs_row_stride) {
+  const int stride = (rhs_row_stride > 0) ? rhs_row_stride : M;
+  for (int r = 0; r < nRHS; ++r) {
+    double* c = rhs + r * rhs_stride;
+    for (int j = 0; j < jMin; ++j) {
+      const int row = j * stride;
+      for (int k = 0; k < M; ++k) c[row + k] = 0.0;
+    }
+    if (jMax <= jMin) continue;
+    {
+      const int row = jMin * stride;
+      const int frow = jMin * M;
+      for (int k = 0; k < M; ++k) c[row + k] /= denom[frow + k];
+    }
+    for (int j = jMin + 1; j < jMax; ++j) {
+      const int row = j * stride;
+      const int prev = (j - 1) * stride;
+      const int frow = j * M;
+      for (int k = 0; k < M; ++k) {
+        c[row + k] =
+            (c[row + k] - c[prev + k] * b[frow + k]) / denom[frow + k];
+      }
+    }
+    for (int j = jMax - 2; j >= jMin; --j) {
+      const int row = j * stride;
+      const int next = (j + 1) * stride;
+      const int frow = j * M;
+      for (int k = 0; k < M; ++k) {
+        c[row + k] -= c_prime[frow + k] * c[next + k];
+      }
+    }
+  }
+}
 
 int vmec_adjust_num_threads(const int max_threads,
                             const int num_surfaces_to_distribute) {

@@ -78,10 +78,8 @@ TEST_P(FourierToRealFftTest, MatchesDft) {
   FourierBasisFastPoloidal fb(&s);
   ToroidalFftPlans plans(s.nZeta, s.nfp, s.mpol);
   if (!plans.kernels_available()) {
-    GTEST_SKIP() << "No FFTX codelet vendored for nZeta=" << s.nZeta
-                 << ", 12*mpol=" << (12 * s.mpol) << "; add this shape to "
-                 << "third_party/fftx_codelets/codegen/dftbatch-sizes.txt"
-                 << " and regenerate to enable this test.";
+    GTEST_SKIP() << "PocketFFT toroidal backend disabled or unavailable for "
+                 << "nZeta=" << s.nZeta << ", mpol=" << s.mpol << ".";
   }
 
   // FourierGeometry with random spectral data.
@@ -176,10 +174,8 @@ TEST_P(FourierToRealFftTest, MatchesDft) {
   check(zCon_d, zCon_f, "zCon");
 }
 
-// Test shapes are chosen from the codelet coverage table
-// (see third_party/fftx_codelets/README.md): even ntor in [6, 18] crossed
-// with even mpol in [6, 18], following nZeta = 2*ntor+4.  We pick four
-// representative points that span the grid.
+// Representative toroidal/poloidal shapes spanning small to large grids
+// (even ntor in [6, 18] crossed with even mpol in [6, 18], nZeta = 2*ntor+4).
 INSTANTIATE_TEST_SUITE_P(
     PhysicsParams, FourierToRealFftTest,
     ::testing::Values(FftTestParams{1, 6, 6, 16, 6},   // small (ntor=6,mpol=6)

@@ -65,6 +65,31 @@ class Nestor : public FreeBoundaryBase {
   RegularizedIntegrals ri_;
   LaplaceSolver ls_;
 
+  // Owned poloidal rows and pre-scaled separable 1D+1D inv-DFT bases.
+  int l_min_ = 0;
+  int l_max_ = -1;
+  int num_l_owned_ = 0;
+  Eigen::MatrixXd cosmu_owned_;
+  Eigen::MatrixXd sinmu_owned_;
+  Eigen::MatrixXd cosnv_scaled_;
+  Eigen::MatrixXd sinnv_scaled_;
+
+  // Pre-allocated folding/scratch matrices (zero heap allocation in update()).
+  Eigen::MatrixXd m_ps_even_;
+  Eigen::MatrixXd m_ps_odd_;
+  Eigen::MatrixXd n_ps_even_;
+  Eigen::MatrixXd n_ps_odd_;
+  Eigen::MatrixXd m_pc_even_;
+  Eigen::MatrixXd m_pc_odd_;
+  Eigen::MatrixXd n_pc_even_;
+  Eigen::MatrixXd n_pc_odd_;
+  Eigen::MatrixXd u_c_;
+  Eigen::MatrixXd u_s_;
+  Eigen::MatrixXd v_c_;
+  Eigen::MatrixXd v_s_;
+  Eigen::MatrixXd pot_u_2d_;
+  Eigen::MatrixXd pot_v_2d_;
+
   std::span<double> bvecShare;
 
   // one row per thread for SumOverThreads

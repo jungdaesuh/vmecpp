@@ -363,15 +363,21 @@ RegularizedIntegrals::RegularizedIntegrals(const Sizes* s,
   tanu.resize(s_.nThetaEven);
   tanv.resize(s_.nZeta);
 
-  // thread-local tangential grid point range
-  int numLocal = tp_.ztMax - tp_.ztMin;
-  greenp.resize(numLocal * s_.nThetaEven * s_.nZeta);
-
   gstore.resize(s_.nThetaEven * s_.nZeta);
 
   // --------------
 
   computeConstants();
+
+  tanu2_ = tanu.cwiseProduct(tanu);
+  tanv2_ = tanv.cwiseProduct(tanv);
+  if (s_.nZeta == 1) {
+    tanv_per2_.resize(nvper_);
+    for (int p = 0; p < nvper_; ++p) {
+      tanv_per2_[p] = tanv_per_[p] * tanv_per_[p];
+    }
+  }
+  greenp_row_.resize(s_.nThetaEven * s_.nZeta);
 }
 
 void RegularizedIntegrals::computeConstants() {
@@ -417,384 +423,379 @@ void RegularizedIntegrals::computeConstants() {
 }
 
 void RegularizedIntegrals::update(const Eigen::VectorXd& bDotN) {
-  if (s_.nZeta == 1) {
-    // Axisymmetric plasma: the surface grid has a single toroidal plane, so the
-    // toroidal integral is performed over nvper_ toroidal images instead.
-    updateAxisymmetric(bDotN);
+  const int numLocal = tp_.ztMax - tp_.ztMin;
+  const int theta_by_nzeta = s_.nThetaEven * s_.nZeta;
+  greenp.setZero(numLocal * theta_by_nzeta);
+
+  updateFused(
+      bDotN,
+      [&](int klpRel, int /*k_local*/, std::span<const double> greenp_row) {
+        std::copy(greenp_row.begin(), greenp_row.end(),
+                  greenp.data() +
+                      static_cast<std::size_t>(klpRel) * theta_by_nzeta);
+      },
+      [](int /*lp*/, int /*k_start*/, int /*k_end*/) {});
+}
+
+void RegularizedIntegrals::updateFused(
+    const Eigen::VectorXd& bDotN,
+    const std::function<void(int, int, std::span<const double>)>& on_greenp_row,
+    const std::function<void(int, int, int)>& on_lp_done) {
+  const int numLocal = tp_.ztMax - tp_.ztMin;
+  const int theta_by_nzeta = s_.nThetaEven * s_.nZeta;
+  const double twopidivnfp = 2.0 * M_PI / s_.nfp;
+
+  gstore.setZero();
+  if (numLocal == 0) {
     return;
   }
 
-  // thread-local tangential grid point range
-  const int theta_by_nzeta = s_.nThetaEven * s_.nZeta;
-  const double twopidivnfp = 2.0 * M_PI / s_.nfp;
+  double* const gp = greenp_row_.data();
+
+  if (s_.nZeta == 1) {
+    // Axisymmetric plasma: the single-plane grid does not resolve the toroidal
+    // angle, so integrate over nvper_ toroidal images of the evaluation point.
+    const int nThetaEven = s_.nThetaEven;
+    const double toroidal_measure = 2.0 * M_PI / nvper_;
+    const double poloidal_step = 2.0 * M_PI / nThetaEven;
+
+    for (int klp = tp_.ztMin; klp < tp_.ztMax; ++klp) {
+      const int klpRel = klp - tp_.ztMin;
+      const int lp = klp;  // k == 0 since nZeta == 1
+      const double bexni = bDotN[klpRel] * s_.wInt[lp];
+
+      const double xp = sg_.rcosuv[klp];
+      const double yp = sg_.rsinuv[klp];
+
+      for (int kl = 0; kl < nThetaEven; ++kl) {
+        gsave[kl] =
+            sg_.rzb2[klp] + sg_.rzb2[kl] - 2 * sg_.z1b[kl] * sg_.z1b[klp];
+        dsave[kl] = sg_.drv[klpRel] + sg_.z1b[kl] * sg_.snz[klpRel];
+        gp[kl] = 0.0;
+      }
+
+      for (int p = 0; p < nvper_; ++p) {
+        const double cosper = std::cos(toroidal_measure * p);
+        const double sinper = std::sin(toroidal_measure * p);
+        const double xper = xp * cosper - yp * sinper;
+        const double yper = xp * sinper + yp * cosper;
+
+        const double sxsave =
+            (sg_.snr[klpRel] * xper - sg_.snv[klpRel] * yper) / sg_.r1b[klp];
+        const double sysave =
+            (sg_.snr[klpRel] * yper + sg_.snv[klpRel] * xper) / sg_.r1b[klp];
+        const double tanv_p = tanv_per_[p];
+        const double tanv_p2 = tanv_per2_[p];
+
+        for (int kl = 0; kl < nThetaEven; ++kl) {
+          if (p == 0 && kl == klp) {
+            continue;
+          }
+          const int delta_l = (kl - lp + nThetaEven) % nThetaEven;
+          const double tu = tanu[delta_l];
+          const double tu2 = tanu2_[delta_l];
+
+          const double ga1_raw = sg_.guu[klpRel] * tu2 +
+                                 sg_.guv[klpRel] * tu * tanv_p +
+                                 sg_.gvv[klpRel] * tanv_p2;
+          const double ga2_raw = sg_.auu[klpRel] * tu2 +
+                                 sg_.auv[klpRel] * tu * tanv_p +
+                                 sg_.avv[klpRel] * tanv_p2;
+          const double ga1 = 1.0 / std::sqrt(ga1_raw);
+          const double ga1_ga2 = ga2_raw * (ga1 * (ga1 * ga1));
+
+          const double denom =
+              gsave[kl] - 2 * (xper * sg_.rcosuv[kl] + yper * sg_.rsinuv[kl]);
+          const double htemp = 1.0 / std::sqrt(denom);
+          const double ftemp = htemp * htemp;
+
+          gp[kl] +=
+              toroidal_measure * (htemp * ftemp *
+                                      (sg_.rcosuv[kl] * sxsave +
+                                       sg_.rsinuv[kl] * sysave + dsave[kl]) -
+                                  ga1_ga2);
+          gstore[kl] += bexni * toroidal_measure * (htemp - ga1);
+        }  // kl
+      }  // p
+
+      // Kink corrections of the analytic approximation (#1070), matching
+      // updateAxisymmetric with the image spacing as toroidal step.
+      const double kink_u =
+          toroidal_measure * poloidal_step / (24.0 * std::sqrt(sg_.guu[klpRel]));
+      const double kink_du = kink_u * sg_.auu[klpRel] / sg_.guu[klpRel];
+      const double kink_v = toroidal_measure * toroidal_measure /
+                            (24.0 * std::sqrt(sg_.gvv[klpRel]));
+      const double kink_dv = kink_v * sg_.avv[klpRel] / sg_.gvv[klpRel];
+      const int l_kink = (lp + nThetaEven / 2) % nThetaEven;
+      gp[l_kink] -= (nvper_ - 1) * kink_du;
+      gstore[l_kink] -= bexni * (nvper_ - 1) * kink_u;
+      for (int kl = 0; kl < nThetaEven; ++kl) {
+        gp[kl] -= kink_dv;
+        gstore[kl] -= bexni * kink_v;
+      }
+
+      // Source-point trapezoidal defects (#1071) on the axisymmetric grid.
+      {
+        const SourcePoint source = {
+            xp,
+            yp,
+            sg_.z1b[klp],
+            (sg_.snr[klpRel] * xp - sg_.snv[klpRel] * yp) / sg_.r1b[klp],
+            (sg_.snr[klpRel] * yp + sg_.snv[klpRel] * xp) / sg_.r1b[klp],
+            sg_.snz[klpRel],
+            1.0,
+            0.0,
+            1.0,
+            sg_.guu[klpRel],
+            sg_.guv[klpRel],
+            sg_.gvv[klpRel],
+            sg_.auu[klpRel],
+            sg_.auv[klpRel],
+            sg_.avv[klpRel]};
+        const SingularDefects defects =
+            ComputeSingularDefects(TaylorPolynomialAt(sg_.rtay, klpRel),
+                                   TaylorPolynomialAt(sg_.ztay, klpRel), source,
+                                   poloidal_step, toroidal_measure);
+        const std::array<double, 5> single_layer =
+            StencilWeights(defects.single_layer, poloidal_step,
+                           toroidal_measure);
+        const std::array<double, 5> double_layer =
+            StencilWeights(defects.double_layer, poloidal_step,
+                           toroidal_measure);
+        const std::array<int, 3> nodes = {lp, (lp + 1) % nThetaEven,
+                                          (lp + nThetaEven - 1) % nThetaEven};
+        for (int q = 0; q < 3; ++q) {
+          gp[nodes[q]] += toroidal_measure * double_layer[q];
+          gstore[nodes[q]] += bexni * toroidal_measure * single_layer[q];
+        }
+      }
+
+      on_greenp_row(klpRel, 0, std::span<const double>(gp, theta_by_nzeta));
+      on_lp_done(klp, 0, 1);
+    }  // klp
+    return;
+  }
+
   // grid steps in u and in the toroidal angle v of one field period
   const double poloidal_step = 2.0 * M_PI / s_.nThetaEven;
   const double toroidal_step = 2.0 * M_PI / s_.nZeta;
 
-  greenp.setZero();
-  gstore.setZero();
+  const int l_min = tp_.ztMin / s_.nZeta;
+  const int l_max = (tp_.ztMax - 1) / s_.nZeta;
 
-  // storage for intermediate results
-  std::vector<double> ga1_buf(s_.nZeta);
-  std::vector<double> ga2_buf(s_.nZeta);
-  std::vector<double> htemp_buf(s_.nZeta);
-  std::vector<double> ftemp_buf(s_.nZeta);
+  for (int lp = l_min; lp <= l_max; ++lp) {
+    const int klp_start = std::max(tp_.ztMin, lp * s_.nZeta);
+    const int klp_end = std::min(tp_.ztMax, (lp + 1) * s_.nZeta);
+    const int k_start = klp_start - lp * s_.nZeta;
+    const int k_end = klp_end - lp * s_.nZeta;
 
-  for (int klp = tp_.ztMin; klp < tp_.ztMax; ++klp) {
-    const int ip_idx_base = (klp - tp_.ztMin) * theta_by_nzeta;
-    int lp = klp / s_.nZeta;
-    int kp = klp % s_.nZeta;
-
-    double bexni = bDotN[klp - tp_.ztMin] * s_.wInt[lp];
-
-    double xp = sg_.rcosuv[klp];
-    double yp = sg_.rsinuv[klp];
-
-    // index of toridal field period; 0, 1, ..., (nfp-1)
-    int p = 0;
-
-    // xper, yper are the Cartesian coordinates of the source point rotated
-    // into field period p. sxsave, sysave are the Cartesian x and y components
-    // of the surface normal there: rcosuv and rsinuv carry r1b times the
-    // cosine and sine of the toroidal angle, so dividing by r1b turns
-    // (snr, snv) into the Cartesian pair rotated by that angle.
-    double xper = xp * sg_.cos_per[p] - yp * sg_.sin_per[p];
-    double yper = xp * sg_.sin_per[p] + yp * sg_.cos_per[p];
-
-    double sxsave =
-        (sg_.snr[klp - tp_.ztMin] * xper - sg_.snv[klp - tp_.ztMin] * yper) /
-        sg_.r1b[klp];
-    double sysave =
-        (sg_.snr[klp - tp_.ztMin] * yper + sg_.snv[klp - tp_.ztMin] * xper) /
-        sg_.r1b[klp];
-
-    for (int kl = 0; kl < theta_by_nzeta; ++kl) {
-      gsave[kl] = sg_.rzb2[klp] + sg_.rzb2[kl] - 2 * sg_.z1b[kl] * sg_.z1b[klp];
-    }
-
-    for (int kl = 0; kl < theta_by_nzeta; ++kl) {
-      dsave[kl] =
-          sg_.drv[klp - tp_.ztMin] + sg_.z1b[kl] * sg_.snz[klp - tp_.ztMin];
-    }
-
-    auto do_loop = [&](int kl_start, int kl_end) {
-      // NOTE: kl is incremented by the loop body
-      for (int kl = kl_start; kl < kl_end;) {
-        // we can compute these once at the beginning
-        const int l = kl / s_.nZeta;
-        const int delta_l = (l - lp + s_.nThetaEven) % s_.nThetaEven;
-
-        // In the following, loops over k are split to help auto-vectorization
-        // kl is increased together with k and reset between loops as needed.
-        const int k_start = kl % s_.nZeta;
-        const int k_end = std::min(s_.nZeta, kl_end - l * s_.nZeta);
-        const int kl_backup = kl;
-
-        for (int k = k_start; k < k_end; ++k, ++kl) {
-          const int delta_k = (k - kp + s_.nZeta) % s_.nZeta;
-          ga1_buf[k] =
-              sg_.guu[klp - tp_.ztMin] * tanu[delta_l] * tanu[delta_l] +
-              sg_.guv[klp - tp_.ztMin] * tanu[delta_l] * tanv[delta_k] +
-              sg_.gvv[klp - tp_.ztMin] * tanv[delta_k] * tanv[delta_k];
-
-          ga2_buf[k] =
-              sg_.auu[klp - tp_.ztMin] * tanu[delta_l] * tanu[delta_l] +
-              sg_.auv[klp - tp_.ztMin] * tanu[delta_l] * tanv[delta_k] +
-              sg_.avv[klp - tp_.ztMin] * tanv[delta_k] * tanv[delta_k];
-        }
-
-        for (int k = k_start; k < k_end; ++k, ++kl) {
-          ga2_buf[k] /= ga1_buf[k];
-          ga1_buf[k] = 1.0 / sqrt(ga1_buf[k]);
-        }
-
-        kl = kl_backup;
-        for (int k = k_start; k < k_end; ++k, ++kl) {
-          ftemp_buf[k] =
-              1.0 /
-              (gsave[kl] - 2 * (xper * sg_.rcosuv[kl] + yper * sg_.rsinuv[kl]));
-          htemp_buf[k] = sqrt(ftemp_buf[k]);
-        }
-
-        kl = kl_backup;
-        for (int k = k_start; k < k_end; ++k, ++kl) {
-          const int ip = ip_idx_base + kl;
-
-          // 2 pi / nfp is the toroidal step of the sum over the nfp
-          // field-period images, which turns that sum into the toroidal
-          // integral over the whole machine.
-          greenp[ip] +=
-              twopidivnfp * (htemp_buf[k] * ftemp_buf[k] *
-                                 (sg_.rcosuv[kl] * sxsave +
-                                  sg_.rsinuv[kl] * sysave + dsave[kl]) -
-                             ga1_buf[k] * ga2_buf[k]);
-          const double g = twopidivnfp * (htemp_buf[k] - ga1_buf[k]);
-          gstore[kl] += bexni * g;
-        }
-      }  // kl
-    };
-
-    // first field period
-    // 0 < kl < klp
-    do_loop(/*kl_start*/ 0, /*kl_end*/ klp);
-    // klp < kl < theta_by_nzeta
-    do_loop(/*kl_start*/ klp + 1, /*kl_end*/ theta_by_nzeta);
-
-    // The analytic approximation vanishes with a kink on the lines
-    // u - u' = \pi and v - v' = \pi, where the Green's function is smooth: 2
-    // tan(\Delta u/2) grows as 4/|\Delta u - \pi|, so 1/\sqrt{ga1} has the
-    // slope 1/(4 \sqrt{guu}) on either side of the u line, ga2/\sqrt{ga1} has
-    // auu/(4 guu^{3/2}), and the v line has the same with gvv and avv. The
-    // trapezoidal sum misses h^2 s/6 at a kink of slope s on a node and
-    // counts h^2 s/12 too much at a kink midway between two nodes, so the
-    // approximation takes h s/6 on the kink nodes, the v value where the two
-    // lines cross, and h s/24 less on the two nodes next to a midway v kink.
-    {
+    for (int kp = k_start; kp < k_end; ++kp) {
+      const int klp = lp * s_.nZeta + kp;
       const int klpRel = klp - tp_.ztMin;
-      const double kink_u =
-          twopidivnfp * poloidal_step / (24.0 * std::sqrt(sg_.guu[klpRel]));
-      const double kink_du = kink_u * sg_.auu[klpRel] / sg_.guu[klpRel];
-      const double kink_v =
-          twopidivnfp * toroidal_step / (24.0 * std::sqrt(sg_.gvv[klpRel]));
-      const double kink_dv = kink_v * sg_.avv[klpRel] / sg_.gvv[klpRel];
-      const int l_kink = (lp + s_.nThetaEven / 2) % s_.nThetaEven;
-      for (int k = 0; k < s_.nZeta; ++k) {
-        const int kl = l_kink * s_.nZeta + k;
-        greenp[ip_idx_base + kl] -= kink_du;
-        gstore[kl] -= bexni * kink_u;
+
+      const double bexni = bDotN[klpRel] * s_.wInt[lp];
+      const double xp = sg_.rcosuv[klp];
+      const double yp = sg_.rsinuv[klp];
+
+      const double rzb2_klp = sg_.rzb2[klp];
+      const double z1b_klp = sg_.z1b[klp];
+      const double drv_klp = sg_.drv[klpRel];
+      const double snz_klp = sg_.snz[klpRel];
+      for (int kl = 0; kl < theta_by_nzeta; ++kl) {
+        gsave[kl] = rzb2_klp + sg_.rzb2[kl] - 2.0 * sg_.z1b[kl] * z1b_klp;
+        dsave[kl] = drv_klp + sg_.z1b[kl] * snz_klp;
+        gp[kl] = 0.0;
       }
-      if (s_.nZeta % 2 == 0) {
-        const int k_kink = (kp + s_.nZeta / 2) % s_.nZeta;
-        const int kl_cross = l_kink * s_.nZeta + k_kink;
-        greenp[ip_idx_base + kl_cross] += kink_du;
-        gstore[kl_cross] += bexni * kink_u;
-        for (int l = 0; l < s_.nThetaEven; ++l) {
-          const int kl = l * s_.nZeta + k_kink;
-          greenp[ip_idx_base + kl] -= kink_dv;
-          gstore[kl] -= bexni * kink_v;
-        }
-      } else {
-        for (const int dk : {(s_.nZeta - 1) / 2, (s_.nZeta + 1) / 2}) {
-          const int k_mid = (kp + dk) % s_.nZeta;
+
+      // --- first field period: p == 0, including analytic subtraction,
+      //     kink corrections (#1070), and source-point defects (#1071) ---
+      {
+        const double xper = xp * sg_.cos_per[0] - yp * sg_.sin_per[0];
+        const double yper = xp * sg_.sin_per[0] + yp * sg_.cos_per[0];
+        const double sxsave =
+            (sg_.snr[klpRel] * xper - sg_.snv[klpRel] * yper) / sg_.r1b[klp];
+        const double sysave =
+            (sg_.snr[klpRel] * yper + sg_.snv[klpRel] * xper) / sg_.r1b[klp];
+
+        const double guu_p = sg_.guu[klpRel];
+        const double guv_p = sg_.guv[klpRel];
+        const double gvv_p = sg_.gvv[klpRel];
+        const double auu_p = sg_.auu[klpRel];
+        const double auv_p = sg_.auv[klpRel];
+        const double avv_p = sg_.avv[klpRel];
+
+        // Scope __restrict__ aliases to the l-loop so their lifetime ends
+        // before the kink and defect corrections update gp/gstore directly.
+        {
+          const double* __restrict__ gsave_p = gsave.data();
+          const double* __restrict__ dsave_p = dsave.data();
+          const double* __restrict__ rcos_p = sg_.rcosuv.data();
+          const double* __restrict__ rsin_p = sg_.rsinuv.data();
+          const double* __restrict__ tanv_p = tanv.data();
+          const double* __restrict__ tanv2_p = tanv2_.data();
+          double* __restrict__ gstore_p = gstore.data();
+          double* __restrict__ gp_p = gp;
+
           for (int l = 0; l < s_.nThetaEven; ++l) {
-            if (l == l_kink) {
-              continue;
+            const int delta_l = (l >= lp) ? (l - lp) : (l - lp + s_.nThetaEven);
+            const double tu = tanu[delta_l];
+            const double tu2 = tanu2_[delta_l];
+            const double guu_tu2 = guu_p * tu2;
+            const double guv_tu = guv_p * tu;
+            const double auu_tu2 = auu_p * tu2;
+            const double auv_tu = auv_p * tu;
+
+            const int kl_base = l * s_.nZeta;
+            const int k_hi_start = (l == lp) ? (kp + 1) : kp;
+
+            for (int k = 0; k < kp; ++k) {
+              const int dk = k - kp + s_.nZeta;
+              const double tv = tanv_p[dk];
+              const double tv2 = tanv2_p[dk];
+              const double ga1_raw = guu_tu2 + guv_tu * tv + gvv_p * tv2;
+              const double ga2_raw = auu_tu2 + auv_tu * tv + avv_p * tv2;
+              const double ga1 = 1.0 / std::sqrt(ga1_raw);
+              const double ga1_ga2 = ga2_raw * (ga1 * (ga1 * ga1));
+
+              const int kl = kl_base + k;
+              const double denom =
+                  gsave_p[kl] - 2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]);
+              const double htemp = 1.0 / std::sqrt(denom);
+              const double ftemp = htemp * htemp;
+              gp_p[kl] += twopidivnfp *
+                          (htemp * ftemp *
+                               (rcos_p[kl] * sxsave + rsin_p[kl] * sysave +
+                                dsave_p[kl]) -
+                           ga1_ga2);
+              gstore_p[kl] += bexni * twopidivnfp * (htemp - ga1);
+            }  // k < kp
+
+            for (int k = k_hi_start; k < s_.nZeta; ++k) {
+              const int dk = k - kp;
+              const double tv = tanv_p[dk];
+              const double tv2 = tanv2_p[dk];
+              const double ga1_raw = guu_tu2 + guv_tu * tv + gvv_p * tv2;
+              const double ga2_raw = auu_tu2 + auv_tu * tv + avv_p * tv2;
+              const double ga1 = 1.0 / std::sqrt(ga1_raw);
+              const double ga1_ga2 = ga2_raw * (ga1 * (ga1 * ga1));
+
+              const int kl = kl_base + k;
+              const double denom =
+                  gsave_p[kl] - 2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]);
+              const double htemp = 1.0 / std::sqrt(denom);
+              const double ftemp = htemp * htemp;
+              gp_p[kl] += twopidivnfp *
+                          (htemp * ftemp *
+                               (rcos_p[kl] * sxsave + rsin_p[kl] * sysave +
+                                dsave_p[kl]) -
+                           ga1_ga2);
+              gstore_p[kl] += bexni * twopidivnfp * (htemp - ga1);
+            }  // k >= k_hi_start
+          }  // l
+        }
+
+        // Kink corrections on u - u' = pi and v - v' = pi (#1070).
+        {
+          const double kink_u =
+              twopidivnfp * poloidal_step / (24.0 * std::sqrt(guu_p));
+          const double kink_du = kink_u * auu_p / guu_p;
+          const double kink_v =
+              twopidivnfp * toroidal_step / (24.0 * std::sqrt(gvv_p));
+          const double kink_dv = kink_v * avv_p / gvv_p;
+          const int l_kink = (lp + s_.nThetaEven / 2) % s_.nThetaEven;
+          for (int k = 0; k < s_.nZeta; ++k) {
+            const int kl = l_kink * s_.nZeta + k;
+            gp[kl] -= kink_du;
+            gstore[kl] -= bexni * kink_u;
+          }
+          if (s_.nZeta % 2 == 0) {
+            const int k_kink = (kp + s_.nZeta / 2) % s_.nZeta;
+            const int kl_cross = l_kink * s_.nZeta + k_kink;
+            gp[kl_cross] += kink_du;
+            gstore[kl_cross] += bexni * kink_u;
+            for (int l = 0; l < s_.nThetaEven; ++l) {
+              const int kl = l * s_.nZeta + k_kink;
+              gp[kl] -= kink_dv;
+              gstore[kl] -= bexni * kink_v;
             }
-            const int kl = l * s_.nZeta + k_mid;
-            greenp[ip_idx_base + kl] += 0.25 * kink_dv;
-            gstore[kl] += bexni * 0.25 * kink_v;
+          } else {
+            for (const int dk : {(s_.nZeta - 1) / 2, (s_.nZeta + 1) / 2}) {
+              const int k_mid = (kp + dk) % s_.nZeta;
+              for (int l = 0; l < s_.nThetaEven; ++l) {
+                if (l == l_kink) {
+                  continue;
+                }
+                const int kl = l * s_.nZeta + k_mid;
+                gp[kl] += 0.25 * kink_dv;
+                gstore[kl] += bexni * 0.25 * kink_v;
+              }
+            }
+          }
+        }
+
+        // Source-point punctured trapezoidal defects (#1071).
+        {
+          const SourcePoint source = {
+              xp,           yp,           z1b_klp, sxsave,      sysave,
+              snz_klp,      sg_.cos_phi[kp], sg_.sin_phi[kp], 1.0 / s_.nfp,
+              guu_p,        guv_p,        gvv_p,   auu_p,       auv_p,
+              avv_p};
+          const SingularDefects defects = ComputeSingularDefects(
+              TaylorPolynomialAt(sg_.rtay, klpRel),
+              TaylorPolynomialAt(sg_.ztay, klpRel), source, poloidal_step,
+              toroidal_step);
+          const std::array<double, 5> single_layer = StencilWeights(
+              defects.single_layer, poloidal_step, toroidal_step);
+          const std::array<double, 5> double_layer = StencilWeights(
+              defects.double_layer, poloidal_step, toroidal_step);
+          const int l_next = (lp + 1) % s_.nThetaEven;
+          const int l_prev = (lp + s_.nThetaEven - 1) % s_.nThetaEven;
+          const int k_next = (kp + 1) % s_.nZeta;
+          const int k_prev = (kp + s_.nZeta - 1) % s_.nZeta;
+          const std::array<int, 5> nodes = {
+              lp * s_.nZeta + kp, l_next * s_.nZeta + kp,
+              l_prev * s_.nZeta + kp, lp * s_.nZeta + k_next,
+              lp * s_.nZeta + k_prev};
+          for (int q = 0; q < 5; ++q) {
+            gp[nodes[q]] += twopidivnfp * double_layer[q];
+            gstore[nodes[q]] += bexni * twopidivnfp * single_layer[q];
           }
         }
       }
-    }
 
-    // The sum skips the source point, where the remainders tend to a
-    // direction-dependent limit and rise linearly; their defects for the
-    // weights 1, theta - theta' and zeta - zeta' go onto the source node and
-    // its four neighbours.
-    {
-      const int klpRel = klp - tp_.ztMin;
-      const SourcePoint source = {xp,
-                                  yp,
-                                  sg_.z1b[klp],
-                                  sxsave,
-                                  sysave,
-                                  sg_.snz[klpRel],
-                                  sg_.cos_phi[kp],
-                                  sg_.sin_phi[kp],
-                                  1.0 / s_.nfp,
-                                  sg_.guu[klpRel],
-                                  sg_.guv[klpRel],
-                                  sg_.gvv[klpRel],
-                                  sg_.auu[klpRel],
-                                  sg_.auv[klpRel],
-                                  sg_.avv[klpRel]};
-      const SingularDefects defects =
-          ComputeSingularDefects(TaylorPolynomialAt(sg_.rtay, klpRel),
-                                 TaylorPolynomialAt(sg_.ztay, klpRel), source,
-                                 poloidal_step, toroidal_step);
-      const std::array<double, 5> single_layer =
-          StencilWeights(defects.single_layer, poloidal_step, toroidal_step);
-      const std::array<double, 5> double_layer =
-          StencilWeights(defects.double_layer, poloidal_step, toroidal_step);
-      const int l_next = (lp + 1) % s_.nThetaEven;
-      const int l_prev = (lp + s_.nThetaEven - 1) % s_.nThetaEven;
-      const int k_next = (kp + 1) % s_.nZeta;
-      const int k_prev = (kp + s_.nZeta - 1) % s_.nZeta;
-      const std::array<int, 5> nodes = {
-          lp * s_.nZeta + kp, l_next * s_.nZeta + kp, l_prev * s_.nZeta + kp,
-          lp * s_.nZeta + k_next, lp * s_.nZeta + k_prev};
-      for (int q = 0; q < 5; ++q) {
-        greenp[ip_idx_base + nodes[q]] += twopidivnfp * double_layer[q];
-        gstore[nodes[q]] += bexni * twopidivnfp * single_layer[q];
-      }
-    }
+      // --- remaining field periods: only the regularized Green's function ---
+      {
+        const double* __restrict__ gsave_p = gsave.data();
+        const double* __restrict__ dsave_p = dsave.data();
+        const double* __restrict__ rcos_p = sg_.rcosuv.data();
+        const double* __restrict__ rsin_p = sg_.rsinuv.data();
+        double* __restrict__ gstore_p = gstore.data();
+        for (int p = 1; p < s_.nfp; ++p) {
+          const double xper = xp * sg_.cos_per[p] - yp * sg_.sin_per[p];
+          const double yper = xp * sg_.sin_per[p] + yp * sg_.cos_per[p];
+          const double sxsave =
+              (sg_.snr[klpRel] * xper - sg_.snv[klpRel] * yper) / sg_.r1b[klp];
+          const double sysave =
+              (sg_.snr[klpRel] * yper + sg_.snv[klpRel] * xper) / sg_.r1b[klp];
 
-    // all following field periods
-    for (int p = 1; p < s_.nfp; ++p) {
-      double xper = xp * sg_.cos_per[p] - yp * sg_.sin_per[p];
-      double yper = xp * sg_.sin_per[p] + yp * sg_.cos_per[p];
-      double sxsave =
-          (sg_.snr[klp - tp_.ztMin] * xper - sg_.snv[klp - tp_.ztMin] * yper) /
-          sg_.r1b[klp];
-      double sysave =
-          (sg_.snr[klp - tp_.ztMin] * yper + sg_.snv[klp - tp_.ztMin] * xper) /
-          sg_.r1b[klp];
-
-      for (int kl = 0; kl < theta_by_nzeta; ++kl) {
-        double ftemp =
-            1.0 /
-            (gsave[kl] - 2 * (xper * sg_.rcosuv[kl] + yper * sg_.rsinuv[kl]));
-        double htemp = sqrt(ftemp);
-
-        // 2 pi / nfp is the toroidal step of the sum over the nfp
-        // field-period images, which turns that sum into the toroidal integral
-        // over the whole machine.
-        greenp[ip_idx_base + kl] +=
-            twopidivnfp * htemp * ftemp *
-            (sg_.rcosuv[kl] * sxsave + sg_.rsinuv[kl] * sysave + dsave[kl]);
-        const double g = twopidivnfp * htemp;
-        gstore[kl] += bexni * g;
-      }  // kl
-    }  // p
-  }  // klp
-}
-
-void RegularizedIntegrals::updateAxisymmetric(const Eigen::VectorXd& bDotN) {
-  // Axisymmetric (nZeta == 1) Green's-function regularization. The single
-  // toroidal plane of the surface grid does not resolve the toroidal angle, so
-  // the toroidal integral of the regularized Green's function is performed by
-  // summing over nvper_ equally-spaced toroidal images of the evaluation point
-  // (educational_VMEC greenf with nvper = 64 for the tokamak). The analytic
-  // approximation is subtracted at every image; its closed-form toroidal
-  // integral is added back in SingularIntegrals.
-  const int numLocal = tp_.ztMax - tp_.ztMin;
-  const int nThetaEven = s_.nThetaEven;  // == theta_by_nzeta since nZeta == 1
-
-  absl::c_fill_n(greenp, numLocal * nThetaEven, 0);
-  absl::c_fill_n(gstore, nThetaEven, 0);
-
-  // 2 pi / nvper_ is the toroidal step of the sum over the nvper_ images,
-  // which turns that sum into the toroidal integral over the whole machine.
-  const double toroidal_measure = 2.0 * M_PI / nvper_;
-  const double poloidal_step = 2.0 * M_PI / nThetaEven;
-
-  for (int klp = tp_.ztMin; klp < tp_.ztMax; ++klp) {
-    const int ip_idx_base = (klp - tp_.ztMin) * nThetaEven;
-    const int klpRel = klp - tp_.ztMin;
-    const int lp = klp;  // k == 0 since nZeta == 1
-
-    const double bexni = bDotN[klpRel] * s_.wInt[lp];
-
-    // source slice at zeta = 0: rcosuv == r1b, rsinuv == 0
-    const double xp = sg_.rcosuv[klp];
-    const double yp = sg_.rsinuv[klp];
-
-    for (int kl = 0; kl < nThetaEven; ++kl) {
-      gsave[kl] = sg_.rzb2[klp] + sg_.rzb2[kl] - 2 * sg_.z1b[kl] * sg_.z1b[klp];
-      dsave[kl] = sg_.drv[klpRel] + sg_.z1b[kl] * sg_.snz[klpRel];
-    }
-
-    // integrate over the toroidal direction by summing the rotated images of
-    // the evaluation point around the whole torus
-    for (int p = 0; p < nvper_; ++p) {
-      const double cosper = std::cos(toroidal_measure * p);
-      const double sinper = std::sin(toroidal_measure * p);
-
-      const double xper = xp * cosper - yp * sinper;
-      const double yper = xp * sinper + yp * cosper;
-
-      const double sxsave =
-          (sg_.snr[klpRel] * xper - sg_.snv[klpRel] * yper) / sg_.r1b[klp];
-      const double sysave =
-          (sg_.snr[klpRel] * yper + sg_.snv[klpRel] * xper) / sg_.r1b[klp];
-
-      const double tanv_p = tanv_per_[p];
-
-      for (int kl = 0; kl < nThetaEven; ++kl) {
-        // The exact singularity (image coincides with the source point) is
-        // handled analytically in SingularIntegrals; skip it here.
-        if (p == 0 && kl == klp) {
-          continue;
+          for (int kl = 0; kl < theta_by_nzeta; ++kl) {
+            const double denom =
+                gsave_p[kl] - 2.0 * (xper * rcos_p[kl] + yper * rsin_p[kl]);
+            const double htemp = 1.0 / std::sqrt(denom);
+            const double ftemp = htemp * htemp;
+            gp[kl] += twopidivnfp * htemp * ftemp *
+                      (rcos_p[kl] * sxsave + rsin_p[kl] * sysave + dsave_p[kl]);
+            gstore_p[kl] += bexni * twopidivnfp * htemp;
+          }
         }
-
-        const int delta_l = (kl - lp + nThetaEven) % nThetaEven;
-
-        double ga1 = sg_.guu[klpRel] * tanu[delta_l] * tanu[delta_l] +
-                     sg_.guv[klpRel] * tanu[delta_l] * tanv_p +
-                     sg_.gvv[klpRel] * tanv_p * tanv_p;
-        double ga2 = sg_.auu[klpRel] * tanu[delta_l] * tanu[delta_l] +
-                     sg_.auv[klpRel] * tanu[delta_l] * tanv_p +
-                     sg_.avv[klpRel] * tanv_p * tanv_p;
-        ga2 /= ga1;
-        ga1 = 1.0 / std::sqrt(ga1);
-
-        const double ftemp =
-            1.0 /
-            (gsave[kl] - 2 * (xper * sg_.rcosuv[kl] + yper * sg_.rsinuv[kl]));
-        const double htemp = std::sqrt(ftemp);
-
-        greenp[ip_idx_base + kl] +=
-            toroidal_measure * (htemp * ftemp *
-                                    (sg_.rcosuv[kl] * sxsave +
-                                     sg_.rsinuv[kl] * sysave + dsave[kl]) -
-                                ga1 * ga2);
-        gstore[kl] += bexni * toroidal_measure * (htemp - ga1);
-      }  // kl
-    }  // p
-
-    // The kinks of the analytic approximation as in update(), with the image
-    // spacing as the toroidal step: the u line crosses every image but the
-    // one at v - v' = \pi, which carries the v line.
-    const double kink_u =
-        toroidal_measure * poloidal_step / (24.0 * std::sqrt(sg_.guu[klpRel]));
-    const double kink_du = kink_u * sg_.auu[klpRel] / sg_.guu[klpRel];
-    const double kink_v = toroidal_measure * toroidal_measure /
-                          (24.0 * std::sqrt(sg_.gvv[klpRel]));
-    const double kink_dv = kink_v * sg_.avv[klpRel] / sg_.gvv[klpRel];
-    const int l_kink = (lp + nThetaEven / 2) % nThetaEven;
-    greenp[ip_idx_base + l_kink] -= (nvper_ - 1) * kink_du;
-    gstore[l_kink] -= bexni * (nvper_ - 1) * kink_u;
-    for (int kl = 0; kl < nThetaEven; ++kl) {
-      greenp[ip_idx_base + kl] -= kink_dv;
-      gstore[kl] -= bexni * kink_v;
-    }
-
-    // The defects of the source point as in update(), with the image spacing
-    // as the step in the toroidal angle, along which the modes do not vary.
-    {
-      const SourcePoint source = {
-          xp,
-          yp,
-          sg_.z1b[klp],
-          (sg_.snr[klpRel] * xp - sg_.snv[klpRel] * yp) / sg_.r1b[klp],
-          (sg_.snr[klpRel] * yp + sg_.snv[klpRel] * xp) / sg_.r1b[klp],
-          sg_.snz[klpRel],
-          1.0,
-          0.0,
-          1.0,
-          sg_.guu[klpRel],
-          sg_.guv[klpRel],
-          sg_.gvv[klpRel],
-          sg_.auu[klpRel],
-          sg_.auv[klpRel],
-          sg_.avv[klpRel]};
-      const SingularDefects defects =
-          ComputeSingularDefects(TaylorPolynomialAt(sg_.rtay, klpRel),
-                                 TaylorPolynomialAt(sg_.ztay, klpRel), source,
-                                 poloidal_step, toroidal_measure);
-      const std::array<double, 5> single_layer =
-          StencilWeights(defects.single_layer, poloidal_step, toroidal_measure);
-      const std::array<double, 5> double_layer =
-          StencilWeights(defects.double_layer, poloidal_step, toroidal_measure);
-      const std::array<int, 3> nodes = {lp, (lp + 1) % nThetaEven,
-                                        (lp + nThetaEven - 1) % nThetaEven};
-      for (int q = 0; q < 3; ++q) {
-        greenp[ip_idx_base + nodes[q]] += toroidal_measure * double_layer[q];
-        gstore[nodes[q]] += bexni * toroidal_measure * single_layer[q];
       }
-    }
-  }  // klp
+
+      on_greenp_row(klpRel, kp - k_start,
+                    std::span<const double>(gp, theta_by_nzeta));
+    }  // kp
+
+    on_lp_done(lp, k_start, k_end);
+  }  // lp
 }
 
 }  // namespace vmecpp

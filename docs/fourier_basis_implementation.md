@@ -46,7 +46,7 @@ std::vector<double> sinnv;    // Pre-computed sin(n*\zeta) with scaling
 
 4. **Derivative computation**: Pre-computed derivative arrays avoid repeated calculations
 
-FFTs would require post-processing for all these physics-specific requirements. Nonetheless, specialized FFT kernels can be compiled for a specific resolution (e.g. [generated using FFTX](https://github.com/spiral-software/fftx)) for a 10-20% speedup relative to the DFT counterparts. Navigate to `src/vmecpp/cpp/third_party/fftx_codelets` for the precise, generated code.
+FFTs require post-processing for these physics-specific conventions, so VMEC++ pairs a poloidal GEMM/DFT transform with a general toroidal FFT backend ([PocketFFT](https://gitlab.mpcdf.mpg.de/mtr/pocketfft), vendored under `src/vmecpp/cpp/third_party/pocketfft`) for 3D resolutions with `nZeta >= 16`, falling back to the partial-DFT path when disabled or for smaller toroidal grids.
 
 ## Two Fourier Basis Representations
 

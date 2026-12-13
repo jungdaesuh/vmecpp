@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <numbers>
 #include <vector>
@@ -273,15 +272,83 @@ SingularIntegrals::SingularIntegrals(const Sizes* s,
 
   const int mnfull = (2 * nf + 1) * (mf + 1);
   bvec_sin.setZero(mnfull);
-  grpmn_sin.setZero(mnfull * numLocal);
   if (s->lasym) {
     bvec_cos.setZero(mnfull);
-    grpmn_cos.setZero(mnfull * numLocal);
   }
+
+  // grpmn_sin / grpmn_cos stay empty until the legacy staged update (or the
+  // checkpoint path) explicitly asks for them.
 
   // -------------
 
   computeCoefficients();
+
+  // Pre-factor the Chebyshev coefficients by the 1D scaling and tabulate the
+  // unscaled bases for the fused 1D+1D GEMM contractions.
+  num_orders_ = mf + nf + 1;
+  const int K = num_orders_;
+  gamma_scaled_.setZero((nf + 1) * (mf + 1), K);
+  for (int n = 0; n <= nf; ++n) {
+    for (int m = 0; m <= mf; ++m) {
+      const int nm_row = n * (mf + 1) + m;
+      for (int order = 0; order <= m + n; ++order) {
+        const int knm = (order * (nf + 1) + n) * (mf + 1) + m;
+        gamma_scaled_(nm_row, order) =
+            chebyshev_coefficients[knm] /
+            (fb_.mscale[m] * fb_.nscale[n]);
+      }
+    }
+  }
+
+  if (numLocal > 0) {
+    l_min_ = tp_.ztMin / s_.nZeta;
+    l_max_ = (tp_.ztMax - 1) / s_.nZeta;
+    num_l_owned_ = l_max_ - l_min_ + 1;
+  }
+  sinmu_owned_.resize(num_l_owned_, mf + 1);
+  cosmu_owned_.resize(num_l_owned_, mf + 1);
+  for (int l_local = 0; l_local < num_l_owned_; ++l_local) {
+    const int l = l_min_ + l_local;
+    const int lr = (l < s_.nThetaReduced) ? l : (s_.nThetaEven - l);
+    const double sgnmu = (l < s_.nThetaReduced) ? 1.0 : -1.0;
+    for (int m = 0; m <= mf; ++m) {
+      const int idx_lm = lr * (s_.mnyq2 + 1) + m;
+      sinmu_owned_(l_local, m) = sgnmu * fb_.sinmu[idx_lm];
+      cosmu_owned_(l_local, m) = fb_.cosmu[idx_lm];
+    }
+  }
+
+  cosnv_mat_.resize(s_.nZeta, nf + 1);
+  sinnv_mat_.resize(s_.nZeta, nf + 1);
+  for (int k = 0; k < s_.nZeta; ++k) {
+    for (int n = 0; n <= nf; ++n) {
+      cosnv_mat_(k, n) = fb_.cosnv[n * s_.nZeta + k];
+      sinnv_mat_(k, n) = fb_.sinnv[n * s_.nZeta + k];
+    }
+  }
+
+  wm_p_.setZero(K, numLocal);
+  wm_m_.setZero(K, numLocal);
+  tc_p_.setZero(K * (nf + 1), num_l_owned_);
+  ts_p_.setZero(K * (nf + 1), num_l_owned_);
+  tc_m_.setZero(K * (nf + 1), num_l_owned_);
+  ts_m_.setZero(K * (nf + 1), num_l_owned_);
+  sc_p_.setZero(K * (nf + 1), mf + 1);
+  cs_p_.setZero(K * (nf + 1), mf + 1);
+  sc_m_.setZero(K * (nf + 1), mf + 1);
+  cs_m_.setZero(K * (nf + 1), mf + 1);
+  if (s->lasym) {
+    cc_p_.setZero(K * (nf + 1), mf + 1);
+    ss_p_.setZero(K * (nf + 1), mf + 1);
+    cc_m_.setZero(K * (nf + 1), mf + 1);
+    ss_m_.setZero(K * (nf + 1), mf + 1);
+  }
+  tmp_tc_.setZero(K, nf + 1);
+  kGrpmnTile_ = std::max(s_.nZeta, 64);
+  s_block_p_.setZero(K, kGrpmnTile_);
+  s_block_m_.setZero(K, kGrpmnTile_);
+  g_block_p_.setZero((nf + 1) * (mf + 1), kGrpmnTile_);
+  g_block_m_.setZero((nf + 1) * (mf + 1), kGrpmnTile_);
 }
 
 void SingularIntegrals::computeCoefficients() {
@@ -344,6 +411,11 @@ void SingularIntegrals::computeCoefficients() {
 }  // computeCoefficients
 
 void SingularIntegrals::update(const Eigen::VectorXd& bDotN, bool fullUpdate) {
+  update(bDotN, fullUpdate, /*populate_grpmn=*/fullUpdate);
+}
+
+void SingularIntegrals::update(const Eigen::VectorXd& bDotN, bool fullUpdate,
+                               bool populate_grpmn) {
 #ifdef _OPENMP
 #pragma omp barrier
 #endif  // _OPENMP
@@ -355,12 +427,67 @@ void SingularIntegrals::update(const Eigen::VectorXd& bDotN, bool fullUpdate) {
 #pragma omp barrier
 #endif  // _OPENMP
 
-  performUpdate(bDotN, fullUpdate);
+  performUpdate(bDotN, fullUpdate, populate_grpmn);
 
 #ifdef _OPENMP
 #pragma omp barrier
 #endif  // _OPENMP
 }  // update
+
+void SingularIntegrals::accumulateGrpmnForLpRow(
+    int klRel_start, int count, int l, int k_start,
+    Eigen::MatrixXd& target_sin, Eigen::MatrixXd& target_cos, double scale) {
+  const int K = num_orders_;
+  for (int order = 0; order < K; ++order) {
+    const Eigen::VectorXd& s_p = chebyshev_s_moments_p[order];
+    const Eigen::VectorXd& s_m = chebyshev_s_moments_m[order];
+    for (int j = 0; j < count; ++j) {
+      s_block_p_(order, j) = s_p[klRel_start + j];
+      s_block_m_(order, j) = s_m[klRel_start + j];
+    }
+  }
+  g_block_p_.leftCols(count).noalias() =
+      gamma_scaled_ * s_block_p_.leftCols(count);
+  g_block_m_.leftCols(count).noalias() =
+      gamma_scaled_ * s_block_m_.leftCols(count);
+
+  const int mnpd = (mf + 1) * (2 * nf + 1);
+  const int l_local = l - l_min_;
+  for (int j = 0; j < count; ++j) {
+    const int k = k_start + j;
+    for (int n = 0; n <= nf; ++n) {
+      const double cv = cosnv_mat_(k, n);
+      const double sv = sinnv_mat_(k, n);
+      for (int m = 0; m <= mf; ++m) {
+        const double su = sinmu_owned_(l_local, m);
+        const double cu = cosmu_owned_(l_local, m);
+        const int nm = n * (mf + 1) + m;
+        const int idx_pos = (nf + n) * (mf + 1) + m;
+        const int idx_neg = (nf - n) * (mf + 1) + m;
+
+        const double sin_minus = su * cv - cu * sv;
+        const double sin_plus = su * cv + cu * sv;
+        if (n == 0 || m == 0) {
+          const double g_sum = scale * (g_block_p_(nm, j) + g_block_m_(nm, j));
+          target_sin(idx_pos, j) += g_sum * sin_minus;
+          if (s_.lasym) {
+            target_cos(idx_pos, j) += g_sum * (cu * cv + su * sv);
+          }
+        } else {
+          target_sin(idx_pos, j) += scale * g_block_m_(nm, j) * sin_minus;
+          target_sin(idx_neg, j) += scale * g_block_p_(nm, j) * sin_plus;
+          if (s_.lasym) {
+            target_cos(idx_pos, j) +=
+                scale * g_block_m_(nm, j) * (cu * cv + su * sv);
+            target_cos(idx_neg, j) +=
+                scale * g_block_p_(nm, j) * (cu * cv - su * sv);
+          }
+        }
+      }  // m
+    }  // n
+  }  // j
+  (void)mnpd;
+}  // accumulateGrpmnForLpRow
 
 void SingularIntegrals::prepareUpdate(
     const Eigen::VectorXd& a, const Eigen::VectorXd& b2,
@@ -436,271 +563,175 @@ void SingularIntegrals::prepareUpdate(
 }  // prepareUpdate
 
 void SingularIntegrals::performUpdate(const Eigen::VectorXd& bDotN,
-                                      bool fullUpdate) {
+                                      bool fullUpdate, bool populate_grpmn) {
   const int numLocal = tp_.ztMax - tp_.ztMin;
+  const int K = num_orders_;
+  const int mnpd = (mf + 1) * (2 * nf + 1);
 
   bvec_sin.setZero();
   if (s_.lasym) {
     bvec_cos.setZero();
   }
 
-  if (fullUpdate) {
-    grpmn_sin.setZero();
-    if (s_.lasym) {
-      grpmn_cos.setZero();
+  if (numLocal == 0) {
+    return;
+  }
+
+  // Chebyshev moments weighted by the surface measure and the normal field.
+  for (int order = 0; order < K; ++order) {
+    const Eigen::VectorXd& m_p = chebyshev_moments_p[order];
+    const Eigen::VectorXd& m_m = chebyshev_moments_m[order];
+    for (int klRel = 0; klRel < numLocal; ++klRel) {
+      const int l = (tp_.ztMin + klRel) / s_.nZeta;
+      const double w = bDotN[klRel] * s_.wInt[l];
+      wm_p_(order, klRel) = m_p[klRel] * w;
+      wm_m_(order, klRel) = m_m[klRel] * w;
     }
   }
 
-  // order: index of the Chebyshev polynomial T_order
-  for (int order = 0; order < 1 + nf + mf; ++order) {
-    for (int n = 0; n < nf + 1; ++n) {
-      for (int m = 0; m < mf + 1; ++m) {
-        const int idx_m_posn = (nf + n) * (mf + 1) + m;
-        const int idx_m_negn = (nf - n) * (mf + 1) + m;
+  // Step 1: toroidal GEMM per owned poloidal row. Because the [K x (nf+1)]
+  // product is column-major, its raw storage is already (n * K + order), the
+  // layout the next poloidal GEMM expects.
+  for (int l_local = 0; l_local < num_l_owned_; ++l_local) {
+    const int l = l_min_ + l_local;
+    const int kl_start = std::max(tp_.ztMin, l * s_.nZeta);
+    const int kl_end = std::min(tp_.ztMax, (l + 1) * s_.nZeta);
+    const int count = kl_end - kl_start;
+    if (count <= 0) {
+      continue;
+    }
+    const int k_start = kl_start - l * s_.nZeta;
+    const int klRel_start = kl_start - tp_.ztMin;
+    const auto wm_p_cols = wm_p_.middleCols(klRel_start, count);
+    const auto wm_m_cols = wm_m_.middleCols(klRel_start, count);
+    const auto cv_rows = cosnv_mat_.middleRows(k_start, count);
+    const auto sv_rows = sinnv_mat_.middleRows(k_start, count);
 
-        // p_mn has degree m + n
-        if (order > m + n) {
-          continue;
+    tmp_tc_.noalias() = wm_p_cols * cv_rows;
+    std::memcpy(tc_p_.col(l_local).data(), tmp_tc_.data(),
+                sizeof(double) * K * (nf + 1));
+    tmp_tc_.noalias() = wm_p_cols * sv_rows;
+    std::memcpy(ts_p_.col(l_local).data(), tmp_tc_.data(),
+                sizeof(double) * K * (nf + 1));
+    tmp_tc_.noalias() = wm_m_cols * cv_rows;
+    std::memcpy(tc_m_.col(l_local).data(), tmp_tc_.data(),
+                sizeof(double) * K * (nf + 1));
+    tmp_tc_.noalias() = wm_m_cols * sv_rows;
+    std::memcpy(ts_m_.col(l_local).data(), tmp_tc_.data(),
+                sizeof(double) * K * (nf + 1));
+  }
+
+  // Step 2: poloidal GEMM.
+  sc_p_.noalias() = tc_p_ * sinmu_owned_;
+  cs_p_.noalias() = ts_p_ * cosmu_owned_;
+  sc_m_.noalias() = tc_m_ * sinmu_owned_;
+  cs_m_.noalias() = ts_m_ * cosmu_owned_;
+  if (s_.lasym) {
+    cc_p_.noalias() = tc_p_ * cosmu_owned_;
+    ss_p_.noalias() = ts_p_ * sinmu_owned_;
+    cc_m_.noalias() = tc_m_ * cosmu_owned_;
+    ss_m_.noalias() = ts_m_ * sinmu_owned_;
+  }
+
+  // Step 3: contract the Chebyshev order with gamma, assembling bvec.
+  for (int n = 0; n <= nf; ++n) {
+    const int row0 = n * K;
+    const int nm_row = n * (mf + 1);
+    for (int m = 0; m <= mf; ++m) {
+      const int len = m + n + 1;
+      const int nm = nm_row + m;
+      double sp = 0.0;
+      double sm = 0.0;
+      double cp = 0.0;
+      double cm = 0.0;
+      double ccp = 0.0;
+      double ssp = 0.0;
+      double ccm = 0.0;
+      double ssm = 0.0;
+      for (int order = 0; order < len; ++order) {
+        const double g = gamma_scaled_(nm, order);
+        const int row = row0 + order;
+        sp += g * sc_p_(row, m);
+        sm += g * sc_m_(row, m);
+        cp += g * cs_p_(row, m);
+        cm += g * cs_m_(row, m);
+        if (s_.lasym) {
+          ccp += g * cc_p_(row, m);
+          ssp += g * ss_p_(row, m);
+          ccm += g * cc_m_(row, m);
+          ssm += g * ss_m_(row, m);
         }
+      }
 
-        const int idx_knm = (order * (nf + 1) + n) * (mf + 1) + m;
-        const double gamma_factor =
-            chebyshev_coefficients[idx_knm] / (fb_.mscale[m] * fb_.nscale[n]);
+      const int idx_pos = (nf + n) * (mf + 1) + m;
+      const int idx_neg = (nf - n) * (mf + 1) + m;
+      if (n == 0 || m == 0) {
+        bvec_sin[idx_pos] = (sp + sm) - (cp + cm);
+        if (s_.lasym) {
+          bvec_cos[idx_pos] = (ccp + ccm) + (ssp + ssm);
+        }
+      } else {
+        bvec_sin[idx_pos] = sm - cm;
+        bvec_sin[idx_neg] = sp + cp;
+        if (s_.lasym) {
+          bvec_cos[idx_pos] = ccm + ssm;
+          bvec_cos[idx_neg] = ccp - ssp;
+        }
+      }
+    }  // m
+  }  // n
 
-        if (n == 0 || m == 0) {
-          // analysum
+  if (fullUpdate && populate_grpmn) {
+    if (grpmn_scratch_sin_.rows() != mnpd ||
+        grpmn_scratch_sin_.cols() != s_.nZeta) {
+      grpmn_scratch_sin_.setZero(mnpd, s_.nZeta);
+      if (s_.lasym) {
+        grpmn_scratch_cos_.setZero(mnpd, s_.nZeta);
+      }
+    }
+    if (grpmn_sin.size() != mnpd * numLocal) {
+      grpmn_sin.setZero(mnpd * numLocal);
+    } else {
+      grpmn_sin.setZero();
+    }
+    if (s_.lasym) {
+      if (grpmn_cos.size() != mnpd * numLocal) {
+        grpmn_cos.setZero(mnpd * numLocal);
+      } else {
+        grpmn_cos.setZero();
+      }
+    }
 
-          for (int kl = tp_.ztMin; kl < tp_.ztMax; ++kl) {
-            const int l = kl / s_.nZeta;
-            const int k = kl % s_.nZeta;
-            const int klRel = kl - tp_.ztMin;
-
-            // The poloidal basis cosmu/sinmu is stored only on the reduced
-            // theta range [0, nThetaReduced). The lasym free-boundary path
-            // integrates over the full theta range, so for l >= nThetaReduced
-            // reflect via stellarator symmetry (theta -> -theta): cos(m*theta)
-            // is even, sin(m*theta) is odd.
-            const int lr = (l < s_.nThetaReduced) ? l : (s_.nThetaEven - l);
-            const double sgnmu = (l < s_.nThetaReduced) ? 1.0 : -1.0;
-            const int idx_lm = lr * (s_.mnyq2 + 1) + m;
-            const int idx_nk = n * s_.nZeta + k;
-
-            // sin(mu - |n|v) * gamma_k(m,n)
-            const double sinp = (sgnmu * fb_.sinmu[idx_lm] * fb_.cosnv[idx_nk] -
-                                 fb_.cosmu[idx_lm] * fb_.sinnv[idx_nk]) *
-                                gamma_factor;
-
-            bvec_sin[idx_m_posn] += (chebyshev_moments_p[order][klRel] +
-                                     chebyshev_moments_m[order][klRel]) *
-                                    bDotN[klRel] * s_.wInt[l] * sinp;
-            if (fullUpdate) {
-              grpmn_sin[idx_m_posn * numLocal + klRel] +=
-                  (chebyshev_s_moments_p[order][klRel] +
-                   chebyshev_s_moments_m[order][klRel]) *
-                  sinp;
-            }
-
-            if (s_.lasym) {
-              // cos(mu - |n|v) * gamma_k(m,n)
-              const double cosp =
-                  (fb_.cosmu[idx_lm] * fb_.cosnv[idx_nk] +
-                   sgnmu * fb_.sinmu[idx_lm] * fb_.sinnv[idx_nk]) *
-                  gamma_factor;
-
-              bvec_cos[idx_m_posn] += (chebyshev_moments_p[order][klRel] +
-                                       chebyshev_moments_m[order][klRel]) *
-                                      bDotN[klRel] * s_.wInt[l] * cosp;
-              if (fullUpdate) {
-                grpmn_cos[idx_m_posn * numLocal + klRel] +=
-                    (chebyshev_s_moments_p[order][klRel] +
-                     chebyshev_s_moments_m[order][klRel]) *
-                    cosp;
-              }
-            }
-          }  // kl
-
-        } else {
-          // analysum2
-          //
-          // M^- and S^- carry sin(mu - |n|v) (mode (m, +|n|)) and M^+ and S^+
-          // carry sin(mu + |n|v) (mode (m, -|n|)): this is the assignment
-          // under which the analytic Fourier coefficients equal those of the
-          // tangent-plane kernels subtracted in RegularizedIntegrals, with the
-          // metric and curvature cross terms as stored. The opposite
-          // assignment (the one PARVMEC's analyt makes by passing slm, tlm,
-          // slp, tlp to analysum2's dummy arguments slp, tlp, slm, tlm) gives
-          // mode (m, n) the coefficient of (m, -n): an error that is first
-          // order in the non-axisymmetric shaping and independent of the
-          // resolution.
-
-          for (int kl = tp_.ztMin; kl < tp_.ztMax; ++kl) {
-            const int l = kl / s_.nZeta;
-            int k = kl % s_.nZeta;
-            // Reflect onto the reduced theta range for l >= nThetaReduced
-            // (sin(m*theta) is odd under theta -> -theta).
-            const int lr = (l < s_.nThetaReduced) ? l : (s_.nThetaEven - l);
-            const double sgnmu = (l < s_.nThetaReduced) ? 1.0 : -1.0;
-            const int idx_lm = lr * (s_.mnyq2 + 1) + m;
-            const int remaining = std::min(s_.nZeta - k, tp_.ztMax - kl);
-
-            const double coeff1 = sgnmu * fb_.sinmu[idx_lm] * gamma_factor;
-            const double coeff2 = fb_.cosmu[idx_lm] * gamma_factor;
-
-            std::array<double, 4> buf_m_posn{};
-            std::array<double, 4> buf_m_negn{};
-
-            int i = 0;
-            for (; i + 3 < remaining; i += 4, k += 4, kl += 4) {
-              // in here l is constant and k always increases
-              const int klRel = kl - tp_.ztMin;
-              const int idx_nk = n * s_.nZeta + k;
-
-              const double c0 = bDotN[klRel + 0] * s_.wInt[l];
-              const double c1 = bDotN[klRel + 1] * s_.wInt[l];
-              const double c2 = bDotN[klRel + 2] * s_.wInt[l];
-              const double c3 = bDotN[klRel + 3] * s_.wInt[l];
-
-              // sin(mu - |n|v) * gamma_k(m,n)
-              const double sinp0 = coeff1 * fb_.cosnv[idx_nk + 0] -
-                                   coeff2 * fb_.sinnv[idx_nk + 0];
-              const double sinp1 = coeff1 * fb_.cosnv[idx_nk + 1] -
-                                   coeff2 * fb_.sinnv[idx_nk + 1];
-              const double sinp2 = coeff1 * fb_.cosnv[idx_nk + 2] -
-                                   coeff2 * fb_.sinnv[idx_nk + 2];
-              const double sinp3 = coeff1 * fb_.cosnv[idx_nk + 3] -
-                                   coeff2 * fb_.sinnv[idx_nk + 3];
-
-              buf_m_posn[0] +=
-                  chebyshev_moments_m[order][klRel + 0] * c0 * sinp0;
-              buf_m_posn[1] +=
-                  chebyshev_moments_m[order][klRel + 1] * c1 * sinp1;
-              buf_m_posn[2] +=
-                  chebyshev_moments_m[order][klRel + 2] * c2 * sinp2;
-              buf_m_posn[3] +=
-                  chebyshev_moments_m[order][klRel + 3] * c3 * sinp3;
-
-              // sin(mu + |n|v) * gamma_k(m,n)
-              const double sinm0 = coeff1 * fb_.cosnv[idx_nk + 0] +
-                                   coeff2 * fb_.sinnv[idx_nk + 0];
-              const double sinm1 = coeff1 * fb_.cosnv[idx_nk + 1] +
-                                   coeff2 * fb_.sinnv[idx_nk + 1];
-              const double sinm2 = coeff1 * fb_.cosnv[idx_nk + 2] +
-                                   coeff2 * fb_.sinnv[idx_nk + 2];
-              const double sinm3 = coeff1 * fb_.cosnv[idx_nk + 3] +
-                                   coeff2 * fb_.sinnv[idx_nk + 3];
-
-              buf_m_negn[0] +=
-                  chebyshev_moments_p[order][klRel + 0] * c0 * sinm0;
-              buf_m_negn[1] +=
-                  chebyshev_moments_p[order][klRel + 1] * c1 * sinm1;
-              buf_m_negn[2] +=
-                  chebyshev_moments_p[order][klRel + 2] * c2 * sinm2;
-              buf_m_negn[3] +=
-                  chebyshev_moments_p[order][klRel + 3] * c3 * sinm3;
-
-              if (fullUpdate) {
-                grpmn_sin[idx_m_posn * numLocal + klRel + 0] +=
-                    chebyshev_s_moments_m[order][klRel + 0] * sinp0;
-                grpmn_sin[idx_m_posn * numLocal + klRel + 1] +=
-                    chebyshev_s_moments_m[order][klRel + 1] * sinp1;
-                grpmn_sin[idx_m_posn * numLocal + klRel + 2] +=
-                    chebyshev_s_moments_m[order][klRel + 2] * sinp2;
-                grpmn_sin[idx_m_posn * numLocal + klRel + 3] +=
-                    chebyshev_s_moments_m[order][klRel + 3] * sinp3;
-
-                grpmn_sin[idx_m_negn * numLocal + klRel + 0] +=
-                    chebyshev_s_moments_p[order][klRel + 0] * sinm0;
-                grpmn_sin[idx_m_negn * numLocal + klRel + 1] +=
-                    chebyshev_s_moments_p[order][klRel + 1] * sinm1;
-                grpmn_sin[idx_m_negn * numLocal + klRel + 2] +=
-                    chebyshev_s_moments_p[order][klRel + 2] * sinm2;
-                grpmn_sin[idx_m_negn * numLocal + klRel + 3] +=
-                    chebyshev_s_moments_p[order][klRel + 3] * sinm3;
-              }
-            }
-
-            bvec_sin[idx_m_posn] +=
-                buf_m_posn[0] + buf_m_posn[1] + buf_m_posn[2] + buf_m_posn[3];
-            bvec_sin[idx_m_negn] +=
-                buf_m_negn[0] + buf_m_negn[1] + buf_m_negn[2] + buf_m_negn[3];
-
-            if (i != remaining) {
-              for (; i < remaining; ++i, ++k, ++kl) {
-                // in here l is constant and k always increases
-                const int klRel = kl - tp_.ztMin;
-                const int idx_nk = n * s_.nZeta + k;
-
-                const double coeff1 = sgnmu * fb_.sinmu[idx_lm] *
-                                      fb_.cosnv[idx_nk] * gamma_factor;
-                const double coeff2 =
-                    fb_.cosmu[idx_lm] * fb_.sinnv[idx_nk] * gamma_factor;
-
-                // sin(mu + |n|v) * gamma_k(m,n)
-                const double sinm = coeff1 + coeff2;
-
-                // sin(mu - |n|v) * gamma_k(m,n)
-                const double sinp = coeff1 - coeff2;
-
-                const double c = bDotN[klRel] * s_.wInt[l];
-                bvec_sin[idx_m_posn] +=
-                    chebyshev_moments_m[order][klRel] * c * sinp;
-                bvec_sin[idx_m_negn] +=
-                    chebyshev_moments_p[order][klRel] * c * sinm;
-
-                if (fullUpdate) {
-                  grpmn_sin[idx_m_posn * numLocal + klRel] +=
-                      chebyshev_s_moments_m[order][klRel] * sinp;
-                  grpmn_sin[idx_m_negn * numLocal + klRel] +=
-                      chebyshev_s_moments_p[order][klRel] * sinm;
-                }
-              }
-            }
-
-            // adjust for the ++kl that's coming from the outer loop
-            --kl;
-          }  // kl
-
+    // Use the exact same GEMM helper as the fused path, then scatter the
+    // per-row [mnpd x nZeta] tile into the legacy row-major [mnpd x numLocal]
+    // storage.
+    for (int l_local = 0; l_local < num_l_owned_; ++l_local) {
+      const int l = l_min_ + l_local;
+      const int kl_start = std::max(tp_.ztMin, l * s_.nZeta);
+      const int kl_end = std::min(tp_.ztMax, (l + 1) * s_.nZeta);
+      const int count = kl_end - kl_start;
+      if (count <= 0) {
+        continue;
+      }
+      const int k_start = kl_start - l * s_.nZeta;
+      const int klRel_start = kl_start - tp_.ztMin;
+      grpmn_scratch_sin_.setZero();
+      if (s_.lasym) {
+        grpmn_scratch_cos_.setZero();
+      }
+      accumulateGrpmnForLpRow(klRel_start, count, l, k_start,
+                              grpmn_scratch_sin_, grpmn_scratch_cos_, 1.0);
+      for (int j = 0; j < count; ++j) {
+        const int dst = klRel_start + j;
+        for (int mn = 0; mn < mnpd; ++mn) {
+          grpmn_sin[mn * numLocal + dst] = grpmn_scratch_sin_(mn, j);
           if (s_.lasym) {
-            for (int kl = tp_.ztMin; kl < tp_.ztMax; ++kl) {
-              const int l = kl / s_.nZeta;
-              const int k = kl % s_.nZeta;
-              const int klRel = kl - tp_.ztMin;
-
-              // Reflect onto the reduced theta range for l >= nThetaReduced
-              // (sin(m*theta) is odd under theta -> -theta).
-              const int lr = (l < s_.nThetaReduced) ? l : (s_.nThetaEven - l);
-              const double sgnmu = (l < s_.nThetaReduced) ? 1.0 : -1.0;
-              const int idx_lm = lr * (s_.mnyq2 + 1) + m;
-              const int idx_nk = n * s_.nZeta + k;
-
-              const double coeff1 =
-                  fb_.cosmu[idx_lm] * fb_.cosnv[idx_nk] * gamma_factor;
-              const double coeff2 =
-                  sgnmu * fb_.sinmu[idx_lm] * fb_.sinnv[idx_nk] * gamma_factor;
-
-              // cos(mu + |n|v) * gamma_k(m,n)
-              const double cosm = coeff1 - coeff2;
-
-              // cos(mu - |n|v) * gamma_k(m,n)
-              const double cosp = coeff1 + coeff2;
-
-              bvec_cos[idx_m_posn] += chebyshev_moments_m[order][klRel] *
-                                      bDotN[klRel] * s_.wInt[l] * cosp;
-              bvec_cos[idx_m_negn] += chebyshev_moments_p[order][klRel] *
-                                      bDotN[klRel] * s_.wInt[l] * cosm;
-              if (fullUpdate) {
-                grpmn_cos[idx_m_posn * numLocal + klRel] +=
-                    chebyshev_s_moments_m[order][klRel] * cosp;
-                grpmn_cos[idx_m_negn * numLocal + klRel] +=
-                    chebyshev_s_moments_p[order][klRel] * cosm;
-              }
-            }
-          }  // kl
-        }  // m == 0 or n == 0
-      }  // m
-    }  // n
-
-  }  // order
+            grpmn_cos[mn * numLocal + dst] = grpmn_scratch_cos_(mn, j);
+          }
+        }
+      }
+    }
+  }
 }  // performUpdate
 
 }  // namespace vmecpp

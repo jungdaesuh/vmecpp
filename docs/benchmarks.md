@@ -20,7 +20,7 @@ These target individual hot functions so a regression can be attributed to a spe
 
 | Benchmark | Description |
 |-----------|-------------|
-| `DftFourierToReal` / `FftFourierToReal` | Inverse transform (Fourier -> real-space geometry), DFT fallback vs FFTX path |
+| `DftFourierToReal` / `FftFourierToReal` | Inverse transform (Fourier -> real-space geometry), DFT fallback vs PocketFFT path |
 | `Dft` / `Fft` (real-space sweep) | Inverse transform cost as the real-space grid (`ntheta`, `nzeta`) is scaled |
 | `BM_FourierToReal_Parallel_W7x_4t` | Inverse transform under VMEC's persistent multi-threaded OpenMP call pattern |
 | `DeAliasConstraintForce` | Spectral-condensation constraint-force de-aliasing (forward+inverse transform pair) |
@@ -28,7 +28,7 @@ These target individual hot functions so a regression can be attributed to a spe
 | `TransformGreensFunctionDerivative` | Free-boundary Green's-function-derivative Fourier transform |
 | `ComputeOutputQuantities` | Post-solve output computation (wout, jxbout, Mercier, ...) -- time spent after the solve has converged |
 
-FFT-path benchmarks are skipped at resolutions for which no vendored FFTX codelet exists (the solver falls back to the DFT path there), so only resolutions with an actual FFT kernel appear in the FFT charts.
+FFT-path benchmarks use PocketFFT for 3D resolutions with `nZeta >= 16` when built with `VMECPP_USE_POCKETFFT` (otherwise the solver falls back to the DFT path).
 
 ```{raw} html
 <script src="https://cdn.jsdelivr.net/npm/chart.js@2.9.2/dist/Chart.min.js"></script>
