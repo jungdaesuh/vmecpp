@@ -9,8 +9,7 @@
 #ifdef VMECPP_USE_FFTX
 
 #include <algorithm>
-#include <complex>
-#include <cstdlib>
+#include <array>
 #include <span>
 
 #include "absl/algorithm/container.h"
@@ -48,28 +47,9 @@ ToroidalFftPlans::ToroidalFftPlans(int n_in, int nfp_in, int mpol_in)
     fftx_full_r2c_destroy = tup_r2c->destroyfp;
     std::free(tup_r2c);
   }
-
-  // Only specialize grids that already have full FFTX coverage. Each
-  // parity must have the same number of modes. AVec=1, APar=0.
-  if (!kernels_available() || mpol % 2 != 0) return;
-  const int modes = mpol / 2;
-  const auto init = [](transformTuple_t* tuple, MixedKernel& m_kernel) {
-    if (tuple) {
-      tuple->initfp();
-      m_kernel.run = tuple->runfp;
-      m_kernel.destroy = tuple->destroyfp;
-      std::free(tuple);
-    }
-  };
-  init(fftx_iprdftbat_cpu_Tuple({{n, kBatch * modes, 1, 0}}), mixed_c2r);
-  init(fftx_prdftbat_cpu_Tuple({{n, kBatch * modes, 0, 1}}), mixed_r2c);
-  init(fftx_prdftbat_cpu_Tuple({{n, 4 * modes, 0, 1}}), lambda_r2c);
 }
 
 ToroidalFftPlans::~ToroidalFftPlans() {
-  if (mixed_c2r.destroy) mixed_c2r.destroy();
-  if (mixed_r2c.destroy) mixed_r2c.destroy();
-  if (lambda_r2c.destroy) lambda_r2c.destroy();
   if (fftx_full_c2r_destroy) (*fftx_full_c2r_destroy)();
   if (fftx_full_r2c_destroy) (*fftx_full_r2c_destroy)();
 }
@@ -175,228 +155,18 @@ inline void FillDstDeriv(const double* spec, const Eigen::VectorXd& nscale,
   }
 }
 
-// A parity block holds M = mpol/2 modes. Each basis has L theta rows and
-// 2*M columns, with all cosine columns first, then all sine columns.
-// Differentiating in theta swaps the two halves. Rebuild from the caller's
-// basis and xmpq each time so scratch can be reused across solves.
-struct PoloidalBasis {
-  Eigen::MatrixXd value;
-  Eigen::MatrixXd derivative;
-  Eigen::MatrixXd constraint;
-
-  void Set(const FourierBasisFastPoloidal& fb, const Eigen::VectorXd& xmpq,
-           int parity, int modes, int rows, bool analysis) {
-    value.resize(rows, 2 * modes);
-    derivative.resize(rows, 2 * modes);
-    constraint.resize(rows, 2 * modes);
-    const auto& c = analysis ? fb.cosmui : fb.cosmu;
-    const auto& s = analysis ? fb.sinmui : fb.sinmu;
-    const auto& cm = analysis ? fb.cosmumi : fb.cosmum;
-    const auto& sm = analysis ? fb.sinmumi : fb.sinmum;
-    for (int j = 0; j < modes; ++j) {
-      const int m = 2 * j + parity;
-      const int offset = m * rows;
-      value.col(j) = c.segment(offset, rows);
-      value.col(modes + j) = s.segment(offset, rows);
-      derivative.col(j) = sm.segment(offset, rows);
-      derivative.col(modes + j) = cm.segment(offset, rows);
-      constraint.col(j) = xmpq[m] * value.col(j);
-      constraint.col(modes + j) = xmpq[m] * value.col(modes + j);
-    }
-  }
-};
-
-using RowMatrix =
-    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
-using Spectrum = Eigen::Matrix<std::complex<double>, Eigen::Dynamic,
-                               Eigen::Dynamic, Eigen::RowMajor>;
-
-// FFTX reads spectra with batch innermost (AVec) and writes contiguous
-// zeta signals (APar). The real buffer is already a column-major matrix
-// of size nZeta x batch. No transpose or copy is needed between kernels.
-void SynthesizeMixed(const FourierGeometry& x, const Eigen::VectorXd& xmpq,
-                     const RadialPartitioning& r, const Sizes& s,
-                     const RadialProfiles& rp,
-                     const FourierBasisFastPoloidal& fb,
-                     const ToroidalFftPlans& plans, RealSpaceGeometry& m_g) {
-  const int modes = s.mpol / 2;
-  const int batch = ToroidalFftPlans::kBatch * modes;
-  const int rows = s.nThetaReduced;
-  thread_local PoloidalBasis basis;
-  thread_local Spectrum spectrum;
-  thread_local Eigen::MatrixXd signals;
-  spectrum.resize(plans.nhalf, batch);
-  signals.resize(s.nZeta, batch);
-  for (int parity = 0; parity < 2; ++parity) {
-    const bool even = parity == 0;
-    basis.Set(fb, xmpq, parity, modes, rows, /*analysis=*/false);
-    for (int jF = r.nsMinF1; jF < r.nsMaxF1; ++jF) {
-      const int surface = jF - r.nsMinF1;
-      // At the axis, only m=0 and m=1 contribute. Sizes guarantees
-      // nZeta >= 2*ntor + 4, so the Nyquist bin is always zero.
-      spectrum.setZero();
-      const int active = jF == 0 ? 1 : modes;
-      for (int j = 0; j < active; ++j) {
-        const int m = 2 * j + parity;
-        const int offset = (surface * s.mpol + m) * (s.ntor + 1);
-        for (int n = 0; n <= s.ntor; ++n) {
-          const int i = offset + n;
-          const double scale = fb.nscale[n] * (n == 0 ? 1.0 : 0.5);
-          const double freq = static_cast<double>(n) * s.nfp;
-          // Each field occupies four blocks: cos(mu), sin(mu), and
-          // their toroidal derivatives. VMEC uses -d(lambda)/dv.
-          auto pack = [&](int q, double cosine, double sine, bool swap,
-                          double sign) {
-            const int col = q * modes + j;
-            const int c = col + (swap ? modes : 0);
-            const int t = col + (swap ? 0 : modes);
-            const double a = scale * cosine;
-            const double b = n == 0 ? 0.0 : scale * sine;
-            spectrum(n, c) = a;
-            spectrum(n, t) = {0.0, -b};
-            spectrum(n, c + 2 * modes) = {0.0, sign * freq * a};
-            spectrum(n, t + 2 * modes) = sign * freq * b;
-          };
-          pack(0, x.rmncc[i], x.rmnss[i], false, 1.0);
-          pack(4, x.zmnsc[i], x.zmncs[i], true, 1.0);
-          pack(8, x.lmnsc[i], x.lmncs[i], true, -1.0);
-        }
-      }
-      plans.mixed_c2r.run(signals.data(),
-                          reinterpret_cast<double*>(spectrum.data()));
-
-      const auto pair = [&](int q) {
-        return signals.middleCols(q * modes, 2 * modes);
-      };
-      const auto dst = [&](std::span<double> v, int index) {
-        return Eigen::Map<RowMatrix, 0, Eigen::OuterStride<>>(
-            v.data() + index * s.nZnT, s.nZeta, rows,
-            Eigen::OuterStride<>(s.nThetaEff));
-      };
-      dst(even ? m_g.r1_e : m_g.r1_o, surface).noalias() =
-          pair(0) * basis.value.transpose();
-      dst(even ? m_g.z1_e : m_g.z1_o, surface).noalias() =
-          pair(4) * basis.value.transpose();
-      dst(even ? m_g.ru_e : m_g.ru_o, surface).noalias() =
-          pair(0) * basis.derivative.transpose();
-      dst(even ? m_g.zu_e : m_g.zu_o, surface).noalias() =
-          pair(4) * basis.derivative.transpose();
-      dst(even ? m_g.lu_e : m_g.lu_o, surface).noalias() =
-          pair(8) * basis.derivative.transpose();
-      dst(even ? m_g.rv_e : m_g.rv_o, surface).noalias() =
-          pair(2) * basis.value.transpose();
-      dst(even ? m_g.zv_e : m_g.zv_o, surface).noalias() =
-          pair(6) * basis.value.transpose();
-      dst(even ? m_g.lv_e : m_g.lv_o, surface).noalias() =
-          pair(10) * basis.value.transpose();
-      if (r.nsMinF <= jF && jF < r.nsMaxFIncludingLcfs) {
-        // Constraint arrays exclude the halo surface at nsMinF1.
-        const int index = jF - r.nsMinF;
-        const double weight = even ? 1.0 : rp.sqrtSF[surface];
-        dst(m_g.rCon, index).noalias() +=
-            weight * pair(0) * basis.constraint.transpose();
-        dst(m_g.zCon, index).noalias() +=
-            weight * pair(4) * basis.constraint.transpose();
-      }
-    }
-  }
-}
-
-// Project theta first. FFTX then reads each column as one contiguous signal
-// and returns unscaled half-spectra with batch innermost.
-void AnalyzeMixed(const RealSpaceForces& d, const Eigen::VectorXd& xmpq,
-                  const RadialPartitioning& rp, const Sizes& s,
-                  const FourierBasisFastPoloidal& fb,
-                  const ToroidalFftPlans& plans, int jMaxRZ,
-                  FourierForces& m_f) {
-  const int modes = s.mpol / 2;
-  const int rows = s.nThetaReduced;
-  thread_local PoloidalBasis basis;
-  thread_local Eigen::MatrixXd signals;
-  thread_local Spectrum spectrum;
-  signals.resize(s.nZeta, ToroidalFftPlans::kBatch * modes);
-  spectrum.resize(plans.nhalf, ToroidalFftPlans::kBatch * modes);
-  for (int parity = 0; parity < 2; ++parity) {
-    const bool even = parity == 0;
-    basis.Set(fb, xmpq, parity, modes, rows, /*analysis=*/true);
-    for (int jF = rp.nsMinF; jF < rp.nsMaxFIncludingLcfs; ++jF) {
-      if (jF == 0 && !even) continue;
-      const int surface = jF - rp.nsMinF;
-      const auto src = [&](std::span<const double> v) {
-        return Eigen::Map<const RowMatrix, 0, Eigen::OuterStride<>>(
-            v.data() + surface * s.nZnT, s.nZeta, rows,
-            Eigen::OuterStride<>(s.nThetaEff));
-      };
-      const auto pair = [&](int q) {
-        return signals.middleCols(q * modes, 2 * modes);
-      };
-      // Lambda extends through the last surface. There are no R or Z
-      // inputs there for fixed boundaries, so transform just four blocks.
-      const bool full = jF < jMaxRZ;
-      if (full) {
-        pair(0).noalias() = src(even ? d.armn_e : d.armn_o) * basis.value;
-        pair(0).noalias() +=
-            src(even ? d.frcon_e : d.frcon_o) * basis.constraint;
-        pair(0).noalias() += src(even ? d.brmn_e : d.brmn_o) * basis.derivative;
-        pair(2).noalias() = -src(even ? d.crmn_e : d.crmn_o) * basis.value;
-        pair(4).noalias() = src(even ? d.azmn_e : d.azmn_o) * basis.value;
-        pair(4).noalias() +=
-            src(even ? d.fzcon_e : d.fzcon_o) * basis.constraint;
-        pair(4).noalias() += src(even ? d.bzmn_e : d.bzmn_o) * basis.derivative;
-        pair(6).noalias() = -src(even ? d.czmn_e : d.czmn_o) * basis.value;
-      }
-      const int lambda = full ? 8 : 0;
-      pair(lambda).noalias() =
-          src(even ? d.blmn_e : d.blmn_o) * basis.derivative;
-      pair(lambda + 2).noalias() =
-          -src(even ? d.clmn_e : d.clmn_o) * basis.value;
-      const int batch = (lambda + 4) * modes;
-      const auto run = full ? plans.mixed_r2c.run : plans.lambda_r2c.run;
-      run(reinterpret_cast<double*>(spectrum.data()), signals.data());
-      // The lambda-only transform packs the same buffer with a shorter
-      // row stride. Apply VMEC's nscale once, including the DC bin.
-      const Eigen::Map<const Spectrum> bins(spectrum.data(), plans.nhalf,
-                                            batch);
-      const int active = jF == 0 ? 1 : modes;
-      for (int j = 0; j < active; ++j) {
-        const int m = 2 * j + parity;
-        const int offset = (surface * s.mpol + m) * (s.ntor + 1);
-        for (int n = 0; n <= s.ntor; ++n) {
-          const double freq = static_cast<double>(n) * s.nfp;
-          const auto cosine = [&](int q) {
-            const int c = q * modes + j;
-            return fb.nscale[n] *
-                   (bins(n, c).real() + freq * bins(n, c + 2 * modes).imag());
-          };
-          const auto sine = [&](int q) {
-            const int c = q * modes + j;
-            return fb.nscale[n] *
-                   (-bins(n, c).imag() + freq * bins(n, c + 2 * modes).real());
-          };
-          const int i = offset + n;
-          if (full) {
-            m_f.frcc[i] = cosine(0);
-            m_f.frss[i] = sine(1);
-            m_f.fzsc[i] = cosine(5);
-            m_f.fzcs[i] = sine(4);
-          }
-          if (jF > 0) {
-            m_f.flsc[i] = cosine(lambda + 1);
-            m_f.flcs[i] = sine(lambda);
-          }
-        }
-      }
-    }
-  }
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // FourierToReal3DSymmFastPoloidalFft
 // ---------------------------------------------------------------------------
 
-void FourierToReal3DSymmFastPoloidalFft(
+namespace {
+
+// Specialize the layout outside the surface loop so the small-grid path
+// keeps the original contiguous slots and per-mode accumulation.
+template <bool UseGemm>
+void FourierToReal3DSymmFastPoloidalFftImpl(
     const FourierGeometry& physical_x, const Eigen::VectorXd& xmpq,
     const RadialPartitioning& r, const Sizes& s, const RadialProfiles& rp,
     const FourierBasisFastPoloidal& fb, const ToroidalFftPlans& plans,
@@ -424,10 +194,6 @@ void FourierToReal3DSymmFastPoloidalFft(
   absl::c_fill(m_geometry.rCon, 0);
   absl::c_fill(m_geometry.zCon, 0);
 
-  if (plans.mixed_kernels_available()) {
-    SynthesizeMixed(physical_x, xmpq, r, s, rp, fb, plans, m_geometry);
-    return;
-  }
   const int nsMinF1 = r.nsMinF1;
   const int nsMinF = r.nsMinF;
   const int ntor = s.ntor;
@@ -450,29 +216,58 @@ void FourierToReal3DSymmFastPoloidalFft(
     Y_batch.resize(full_count * nZeta);
   }
   FftComplex* X = reinterpret_cast<FftComplex*>(X_batch.data());
-  // Slot indices for the 12 quantities transformed per m.
+
+  const int modes = mpol / 2;
+  const int rows = s.nThetaReduced;
+  struct PoloidalBasis {
+    Eigen::MatrixXd value;
+    Eigen::MatrixXd derivative;
+    Eigen::MatrixXd constraint;
+  };
+  thread_local std::array<PoloidalBasis, 2> basis;
+  if constexpr (UseGemm) {
+    for (int parity = 0; parity < 2; ++parity) {
+      auto& b = basis[parity];
+      b.value.resize(rows, mpol);
+      b.derivative.resize(rows, mpol);
+      b.constraint.resize(rows, mpol);
+      // Cosine columns first, followed by sine columns of the same parity.
+      for (int j = 0; j < modes; ++j) {
+        const int m = 2 * j + parity;
+        b.value.col(j) = fb.cosmu.segment(m * rows, rows);
+        b.value.col(modes + j) = fb.sinmu.segment(m * rows, rows);
+        b.derivative.col(j) = fb.sinmum.segment(m * rows, rows);
+        b.derivative.col(modes + j) = fb.cosmum.segment(m * rows, rows);
+        b.constraint.col(j) = xmpq[m] * b.value.col(j);
+        b.constraint.col(modes + j) = xmpq[m] * b.value.col(modes + j);
+      }
+    }
+  }
+
+  // Each pair starts with the coefficient of cos(mu), including Z and lambda.
   enum Slot {
     kRmkcc = 0,
     kRmkss = 1,
     kRmkccN = 2,
     kRmkssN = 3,
-    kZmksc = 4,
-    kZmkcs = 5,
-    kZmkscN = 6,
-    kZmkcsN = 7,
-    kLmksc = 8,
-    kLmkcs = 9,
-    kLmkscN = 10,
-    kLmkcsN = 11,
+    kZmkcs = 4,
+    kZmksc = 5,
+    kZmkcsN = 6,
+    kZmkscN = 7,
+    kLmkcs = 8,
+    kLmksc = 9,
+    kLmkcsN = 10,
+    kLmkscN = 11,
   };
-  // Slot index = m * kBatch + quantity (all 12 quantities of one m
-  // contiguous, then next m, ...). This batches all mpol*12 transforms
-  // for one radial surface into a single FFTX call.
-  auto X_slot = [&](int m_idx, int q_idx) {
-    return X + (m_idx * kBatch + q_idx) * nhalf;
+  // Each FFTX signal is contiguous. Group signals by parity and quantity
+  // so that each pair is an nZeta x mpol matrix, without a transpose.
+  const auto slot = [&](int m, int q) {
+    if constexpr (!UseGemm) return m * kBatch + q;
+    return ((m % 2) * kBatch + q) * modes + m / 2;
   };
-  auto Y_slot = [&](int m_idx, int q_idx) {
-    return Y_batch.data() + (m_idx * kBatch + q_idx) * nZeta;
+  auto X_slot = [&](int m, int q) { return X + slot(m, q) * nhalf; };
+  auto Y_slot = [&](int m, int q) {
+    return Y_batch.data() + slot(m, q) * nZeta;
   };
 
   for (int jF = nsMinF1; jF < r.nsMaxF1; ++jF) {
@@ -517,6 +312,48 @@ void FourierToReal3DSymmFastPoloidalFft(
     // Single 12*mpol batched c2r for the entire surface via FFTX.
     // FFTX input does NOT get destroyed.
     plans.fftx_full_c2r_run(Y_batch.data(), X_batch.data());
+
+    if constexpr (UseGemm) {
+      const int surface = jF - nsMinF1;
+      const auto dst = [&](std::span<double> field, int index) {
+        return Eigen::Map<Eigen::MatrixXd, 0, Eigen::OuterStride<>>(
+            field.data() + index * s.nZnT, rows, nZeta,
+            Eigen::OuterStride<>(s.nThetaEff));
+      };
+      for (int parity = 0; parity < 2; ++parity) {
+        const bool even = parity == 0;
+        const auto& b = basis[parity];
+        const auto pair = [&](Slot q) {
+          return Eigen::Map<const Eigen::MatrixXd>(Y_slot(parity, q), nZeta,
+                                                   mpol);
+        };
+        dst(even ? m_geometry.r1_e : m_geometry.r1_o, surface).noalias() =
+            b.value * pair(kRmkcc).transpose();
+        dst(even ? m_geometry.z1_e : m_geometry.z1_o, surface).noalias() =
+            b.value * pair(kZmkcs).transpose();
+        dst(even ? m_geometry.ru_e : m_geometry.ru_o, surface).noalias() =
+            b.derivative * pair(kRmkcc).transpose();
+        dst(even ? m_geometry.zu_e : m_geometry.zu_o, surface).noalias() =
+            b.derivative * pair(kZmkcs).transpose();
+        dst(even ? m_geometry.lu_e : m_geometry.lu_o, surface).noalias() =
+            b.derivative * pair(kLmkcs).transpose();
+        dst(even ? m_geometry.rv_e : m_geometry.rv_o, surface).noalias() =
+            b.value * pair(kRmkccN).transpose();
+        dst(even ? m_geometry.zv_e : m_geometry.zv_o, surface).noalias() =
+            b.value * pair(kZmkcsN).transpose();
+        dst(even ? m_geometry.lv_e : m_geometry.lv_o, surface).noalias() =
+            -b.value * pair(kLmkcsN).transpose();
+        if (nsMinF <= jF && jF < r.nsMaxFIncludingLcfs) {
+          const int index = jF - nsMinF;
+          const double weight = even ? 1.0 : rp.sqrtSF[surface];
+          dst(m_geometry.rCon, index).noalias() +=
+              weight * b.constraint * pair(kRmkcc).transpose();
+          dst(m_geometry.zCon, index).noalias() +=
+              weight * b.constraint * pair(kZmkcs).transpose();
+        }
+      }
+      continue;
+    }
 
     // === Poloidal accumulation per m ===
     for (int m = 0; m < mpol; ++m) {
@@ -607,6 +444,25 @@ void FourierToReal3DSymmFastPoloidalFft(
   }  // jF
 }
 
+}  // namespace
+
+void FourierToReal3DSymmFastPoloidalFft(
+    const FourierGeometry& physical_x, const Eigen::VectorXd& xmpq,
+    const RadialPartitioning& r, const Sizes& s, const RadialProfiles& rp,
+    const FourierBasisFastPoloidal& fb, const ToroidalFftPlans& plans,
+    RealSpaceGeometry& m_geometry) {
+  // On short grids the per-mode loop costs less than setting up matrix
+  // products. The two parity blocks must have equal sizes.
+  const bool use_gemm = s.mpol >= 10 && s.mpol % 2 == 0 && s.nZeta >= 24;
+  if (use_gemm) {
+    FourierToReal3DSymmFastPoloidalFftImpl<true>(physical_x, xmpq, r, s, rp, fb,
+                                                 plans, m_geometry);
+  } else {
+    FourierToReal3DSymmFastPoloidalFftImpl<false>(physical_x, xmpq, r, s, rp,
+                                                  fb, plans, m_geometry);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // ForcesToFourier3DSymmFastPoloidalFft
 // ---------------------------------------------------------------------------
@@ -628,10 +484,6 @@ void ForcesToFourier3DSymmFastPoloidalFft(
     jMaxRZ = std::min(rp.nsMaxF, fc.ns);
   }
 
-  if (plans.mixed_kernels_available()) {
-    AnalyzeMixed(d, xmpq, rp, s, fb, plans, jMaxRZ, m_physical_forces);
-    return;
-  }
   const int jMinL = 1;
   const int ntor = s.ntor;
   const int nhalf = plans.nhalf;

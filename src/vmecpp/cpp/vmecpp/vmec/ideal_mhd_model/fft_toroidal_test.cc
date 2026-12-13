@@ -10,7 +10,6 @@
 
 #include "vmecpp/vmec/ideal_mhd_model/fft_toroidal.h"
 
-#include <array>
 #include <cmath>
 #include <random>
 #include <span>
@@ -64,40 +63,8 @@ RadialProfiles MakeProfiles(const Sizes& s, const RadialPartitioning& rp,
 struct FftTestParams {
   int nfp, mpol, ntor, nzeta, ns;
   bool lasym = false;
-  bool free_boundary = false;
   int partitions = 1;
 };
-
-// Cover each mixed batch size that also has a full-surface plan. Include
-// W7-X, a padded theta stride, a partition with a halo, both boundary
-// policies, and grids that must continue to use the original codelets.
-constexpr std::array<FftTestParams, 9> kCases = {
-    {{1, 6, 6, 16, 6},
-     {5, 8, 8, 20, 10},
-     {1, 18, 18, 40, 12},
-     {5, 6, 6, 36, 8},
-     {5, 8, 8, 36, 10, true},
-     {5, 10, 10, 36, 20, false, true, 2},
-     {5, 12, 12, 36, 20},
-     {5, 12, 16, 36, 20, false, false, 2},
-     {5, 14, 16, 36, 20}}};
-
-TEST(ToroidalFftPlansTest, RequiresEveryMixedKernel) {
-  for (int mpol : {6, 8, 10, 12}) {
-    ToroidalFftPlans plans(36, 5, mpol);
-    EXPECT_TRUE(plans.kernels_available());
-    EXPECT_TRUE(plans.mixed_kernels_available());
-  }
-  const ToroidalFftPlans full(36, 5, 14);
-  EXPECT_TRUE(full.kernels_available());
-  EXPECT_FALSE(full.mixed_kernels_available());
-  const ToroidalFftPlans odd(36, 5, 7);
-  EXPECT_FALSE(odd.kernels_available());
-  EXPECT_FALSE(odd.mixed_kernels_available());
-  const ToroidalFftPlans unsupported(50, 5, 12);
-  EXPECT_FALSE(unsupported.kernels_available());
-  EXPECT_FALSE(unsupported.mixed_kernels_available());
-}
 
 class FourierToRealFftTest : public ::testing::TestWithParam<FftTestParams> {};
 
@@ -108,7 +75,7 @@ TEST_P(FourierToRealFftTest, MatchesDft) {
 
   RadialPartitioning rp;
   rp.adjustRadialPartitioning(p.partitions, p.partitions - 1, p.ns,
-                              p.free_boundary, /*printout=*/false);
+                              /*lfreeb=*/false, /*printout=*/false);
 
   FourierBasisFastPoloidal fb(&s);
   ToroidalFftPlans plans(s.nZeta, s.nfp, s.mpol);
@@ -206,8 +173,19 @@ TEST_P(FourierToRealFftTest, MatchesDft) {
   check(zCon_d, zCon_f, "zCon");
 }
 
-INSTANTIATE_TEST_SUITE_P(PhysicsParams, FourierToRealFftTest,
-                         ::testing::ValuesIn(kCases));
+// Include the small-grid loop, the first matrix batch, a padded theta
+// stride, and a partition whose constraint arrays exclude the inner halo.
+INSTANTIATE_TEST_SUITE_P(
+    PhysicsParams, FourierToRealFftTest,
+    ::testing::Values(FftTestParams{1, 6, 6, 16, 6},
+                      FftTestParams{5, 8, 6, 16, 10},
+                      FftTestParams{5, 8, 8, 20, 10},
+                      FftTestParams{5, 10, 6, 16, 10},
+                      FftTestParams{5, 10, 10, 24, 10},
+                      FftTestParams{5, 10, 10, 36, 20, true},
+                      FftTestParams{5, 12, 12, 36, 20},
+                      FftTestParams{5, 12, 16, 36, 20, false, 2},
+                      FftTestParams{1, 18, 18, 40, 12}));
 
 // ============================================================================
 // ForcesToFourier tests
@@ -218,17 +196,15 @@ class ForcesToFourierFftTest : public ::testing::TestWithParam<FftTestParams> {
 
 TEST_P(ForcesToFourierFftTest, MatchesDft) {
   const auto& p = GetParam();
-  const Sizes s(p.lasym, p.nfp, p.mpol, p.ntor,
+  const Sizes s(/*lasym=*/false, p.nfp, p.mpol, p.ntor,
                 /*ntheta=*/0, p.nzeta);
 
   RadialPartitioning rp;
-  rp.adjustRadialPartitioning(p.partitions, p.partitions - 1, p.ns,
-                              p.free_boundary, /*printout=*/false);
+  rp.adjustRadialPartitioning(/*num_threads=*/1, /*thread_id=*/0, p.ns,
+                              /*lfreeb=*/false, /*printout=*/false);
 
   FourierBasisFastPoloidal fb(&s);
   ToroidalFftPlans plans(s.nZeta, s.nfp, s.mpol);
-
-  ASSERT_TRUE(plans.kernels_available());
 
   // Real-space forces with random data.
   const int nrzt = s.nZnT * (rp.nsMaxF - rp.nsMinF);
@@ -264,18 +240,16 @@ TEST_P(ForcesToFourierFftTest, MatchesDft) {
     xmpq[m] = m * (m - 1);
   }
 
-  FlowControl fc(p.free_boundary, /*delt=*/0.9, /*num_grids=*/1);
+  FlowControl fc(/*lfreeb=*/false, /*delt=*/0.9, /*num_grids=*/1);
   fc.ns = p.ns;
-  const auto pressure = p.free_boundary ? VacuumPressureState::kInitialized
-                                        : VacuumPressureState::kOff;
 
   auto ff_dft = std::make_unique<FourierForces>(&s, &rp, p.ns);
   auto ff_fft = std::make_unique<FourierForces>(&s, &rp, p.ns);
 
-  ForcesToFourier3DSymmFastPoloidal(forces, xmpq, rp, fc, s, fb, pressure,
-                                    *ff_dft);
+  ForcesToFourier3DSymmFastPoloidal(forces, xmpq, rp, fc, s, fb,
+                                    VacuumPressureState::kOff, *ff_dft);
   ForcesToFourier3DSymmFastPoloidalFft(forces, xmpq, rp, fc, s, fb, plans,
-                                       pressure, *ff_fft);
+                                       VacuumPressureState::kOff, *ff_fft);
 
   auto check = [&](std::span<const double> a, std::span<const double> b,
                    const char* name) {
@@ -295,7 +269,10 @@ TEST_P(ForcesToFourierFftTest, MatchesDft) {
 }
 
 INSTANTIATE_TEST_SUITE_P(PhysicsParams, ForcesToFourierFftTest,
-                         ::testing::ValuesIn(kCases));
+                         ::testing::Values(FftTestParams{1, 6, 6, 16, 6},
+                                           FftTestParams{5, 8, 8, 20, 10},
+                                           FftTestParams{5, 12, 16, 36, 20},
+                                           FftTestParams{1, 18, 18, 40, 12}));
 
 }  // namespace
 }  // namespace vmecpp
