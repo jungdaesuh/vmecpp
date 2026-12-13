@@ -3455,6 +3455,10 @@ class _LazySolverState(SolverState):
     the state: converting the C++ geometry under whatever ``jax_enable_x64`` context
     happens to be active at first property access would otherwise silently downgrade
     a stashed float64 snapshot to float32.
+
+    Keep a local reference to the C++ state before checking either cache. Another
+    reader can fill both caches and release the state during conversion. If two
+    readers convert the same field, setdefault returns the first published value.
     """
 
     # SolverState's array fields make the generated hash fail at runtime, and
@@ -3472,8 +3476,6 @@ class _LazySolverState(SolverState):
     def _from_cpp_lazy(cls, cpp_state: _vmecpp.SolverState) -> _LazySolverState:
         self = object.__new__(cls)
         object.__setattr__(self, "_cpp_state", cpp_state)
-        object.__setattr__(self, "_geometry_cache", None)
-        object.__setattr__(self, "_half_grid_cache", None)
         jax_mod = _get_initialized_jax()
         x64_enabled: bool | None = (
             bool(jax_mod.config.jax_enable_x64) if jax_mod is not None else None
@@ -3485,16 +3487,13 @@ class _LazySolverState(SolverState):
         return self
 
     def _release_cpp_state_if_materialized(self) -> None:
-        if (
-            object.__getattribute__(self, "_geometry_cache") is not None
-            and object.__getattribute__(self, "_half_grid_cache") is not None
-        ):
+        if "_geometry_cache" in self.__dict__ and "_half_grid_cache" in self.__dict__:
             object.__setattr__(self, "_cpp_state", None)
 
     def _materialize_geometry(self) -> _geometry.Geometry:
-        cached = object.__getattribute__(self, "_geometry_cache")
+        cpp_state = object.__getattribute__(self, "_cpp_state")
+        cached = self.__dict__.get("_geometry_cache")
         if cached is None:
-            cpp_state = object.__getattribute__(self, "_cpp_state")
             jax_mod = _load_jax()
             geometry_mod = importlib.import_module("vmecpp.geometry")
             x64_enabled = object.__getattribute__(self, "_x64_enabled")
@@ -3505,16 +3504,16 @@ class _LazySolverState(SolverState):
             )
             with jax_mod.ensure_compile_time_eval(), x64_ctx:
                 cached = geometry_mod.from_cpp(cpp_state.geometry)
-            object.__setattr__(self, "_geometry_cache", cached)
+            cached = self.__dict__.setdefault("_geometry_cache", cached)
             self._release_cpp_state_if_materialized()
         return cached
 
     def _materialize_half_grid(self) -> HalfGridFields:
-        cached = object.__getattribute__(self, "_half_grid_cache")
+        cpp_state = object.__getattribute__(self, "_cpp_state")
+        cached = self.__dict__.get("_half_grid_cache")
         if cached is None:
-            cpp_state = object.__getattribute__(self, "_cpp_state")
             cached = HalfGridFields._from_cpp(cpp_state.half_grid)
-            object.__setattr__(self, "_half_grid_cache", cached)
+            cached = self.__dict__.setdefault("_half_grid_cache", cached)
             self._release_cpp_state_if_materialized()
         return cached
 
